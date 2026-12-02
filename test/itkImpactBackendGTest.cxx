@@ -2321,7 +2321,7 @@ TEST(ImpactBackend, BatchBudgetIsMeasuredAndABatchOutOfMemoryIsHalved)
   EXPECT_EQ(itk::Impact::MeasureBatchBudget(fx.configs[0], torch::Device(torch::kCPU)), 0);
   itk::Impact::ConfigureBatchSize(fx.configs, torch::Device(torch::kCPU), 5);
   EXPECT_EQ(itk::GetBatchSize(fx.configs[0]), 5);
-  if (torch::cuda::is_available() && ITK_IMPACT_HAS_CUDA_MEMORY_STATS)
+  if (torch::cuda::is_available())
   {
     const int64_t budget = itk::Impact::MeasureBatchBudget(fx.configs[0], torch::Device(torch::kCUDA, 0));
     EXPECT_GT(budget, 1);
