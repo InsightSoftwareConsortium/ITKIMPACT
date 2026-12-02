@@ -832,14 +832,10 @@ WriteVoxelFieldToDisplacement(const torch::Tensor &                             
   const float * dPtr = dCpu.data_ptr<float>();
 
   ImageRegionIteratorWithIndex<FieldType> oit(output, output->GetLargestPossibleRegion());
-  for (oit.GoToBegin(); !oit.IsAtEnd(); ++oit)
+  // The region in its own order, x fastest: the tensor's, wherever the region starts.
+  size_t base = 0;
+  for (oit.GoToBegin(); !oit.IsAtEnd(); ++oit, ++base)
   {
-    const auto idx = oit.GetIndex();
-    size_t     base = 0;
-    for (unsigned int t = 0; t < Dim; ++t)
-    {
-      base = base * static_cast<size_t>(spatial[t]) + static_cast<size_t>(idx[Dim - 1 - t]);
-    }
     const float * v = dPtr + base * Dim; // components in (z, y, x) order
 
     VectorType physical;
@@ -988,14 +984,10 @@ DisplacementToVoxelField(const Image<Vector<float, Dim>, Dim> *                 
   // Channel-last {z,y,x, Dim} buffer (component order z,y,x), x fastest.
   std::vector<float>                           buffer(static_cast<size_t>(numberOfVoxels) * Dim);
   ImageRegionConstIteratorWithIndex<FieldType> it(field, field->GetLargestPossibleRegion());
-  for (it.GoToBegin(); !it.IsAtEnd(); ++it)
+  // The region in its own order, x fastest: the tensor's, wherever the region starts.
+  size_t base = 0;
+  for (it.GoToBegin(); !it.IsAtEnd(); ++it, ++base)
   {
-    const auto idx = it.GetIndex();
-    size_t     base = 0;
-    for (unsigned int t = 0; t < Dim; ++t)
-    {
-      base = base * static_cast<size_t>(spatial[t]) + static_cast<size_t>(idx[Dim - 1 - t]);
-    }
     const auto u = it.Get(); // physical mm, ITK x,y,z
     for (unsigned int ch = 0; ch < Dim; ++ch)
     {
