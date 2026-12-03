@@ -25,6 +25,7 @@
 #include "itkImage.h"
 #include "itkImageRegionIteratorWithIndex.h"
 #include "itkBSplineInterpolateImageFunction.h"
+#include "itkBSplineTransformInitializer.h"
 
 #include "itkImageToTensorFilter.h"
 #include "itkImpactModelConfiguration.h"
@@ -3233,6 +3234,179 @@ TEST(ImpactTorchAdam, TranslationRecoveryIntensity)
     for (unsigned int d = 0; d < 3; ++d)
       EXPECT_LT(err[d], 0.3) << "axis " << d << " displacement off (variant " << variant << ")";
   }
+}
+
+// The largest of `largest` and `difference`, infinite once a difference is not finite.
+static double
+Worse(double largest, double difference)
+{
+  return std::isfinite(difference) ? std::max(largest, difference) : std::numeric_limits<double>::infinity();
+}
+
+// How far a filter's dense output lies from the map of its BSplineTransform, in mm, over the fixed image's voxels.
+static double
+OffItsBSpline(TorchAdamFilterType * filter, const ImageType * fixed)
+{
+  TorchAdamFilterType::BSplineTransformType * bspline = filter->GetBSplineTransform();
+  if (bspline == nullptr)
+    return std::numeric_limits<double>::infinity();
+  const TorchAdamFieldType *                                 field = filter->GetOutput();
+  double                                                     gap = 0.0;
+  itk::ImageRegionConstIteratorWithIndex<TorchAdamFieldType> it(field, field->GetLargestPossibleRegion());
+  for (it.GoToBegin(); !it.IsAtEnd(); ++it)
+  {
+    ImageType::PointType point;
+    fixed->TransformIndexToPhysicalPoint(it.GetIndex(), point);
+    const auto mapped = bspline->TransformPoint(point);
+    for (unsigned int d = 0; d < 3; ++d)
+      gap = Worse(gap, std::abs(mapped[d] - point[d] - it.Get()[d]));
+  }
+  return gap;
+}
+
+// With BSplineGrid the field is ITK's BSplineTransform on the lattice BSplineTransformInitializer lays over the fixed
+// image, a cell of its a cell of the control grid: the dense output is that transform's displacement at every voxel,
+// under an oblique, anisotropic geometry, and the stage recovers the translation as the cells' grid does. The lattice
+// is indexed along the image's axes: on axes the initializer would flip, and on a region that does not start at zero,
+// the output is still the transform's.
+TEST(ImpactTorchAdam, ABSplineGridIsItksTransformAndRecoversATranslation)
+{
+  using BSplineType = TorchAdamFilterType::BSplineTransformType;
+  const double             tx = 1.5, ty = -2.0, tz = 1.0;
+  ImageType::DirectionType direction;
+  direction.SetIdentity();
+  direction[0][0] = direction[1][1] = std::cos(0.30);
+  direction[0][1] = -std::sin(0.30);
+  direction[1][0] = std::sin(0.30);
+  ImageType::SpacingType spacing;
+  spacing[0] = 1.3;
+  spacing[1] = 0.8;
+  spacing[2] = 1.1;
+  auto fixed = MakeTorchAdamPattern(20, 0, 0, 0, spacing, direction);
+  auto moving = MakeTorchAdamPattern(20, tx, ty, tz, spacing, direction);
+
+  auto filter = TorchAdamFilterType::New();
+  filter->SetFixedImage(fixed);
+  filter->SetMovingImage(moving);
+  filter->SetGridShrinkFactor(2);
+  filter->BSplineGridOn();
+  filter->SetNumberOfIterations(300);
+  filter->SetLearningRate(0.2);
+  filter->SetRegularizationWeight(0.02);
+  filter->Update();
+
+  BSplineType * bspline = filter->GetBSplineTransform();
+  ASSERT_NE(bspline, nullptr);
+  auto                      laid = BSplineType::New();
+  BSplineType::MeshSizeType mesh;
+  mesh.Fill(10);
+  auto initializer = itk::BSplineTransformInitializer<BSplineType, ImageType>::New();
+  initializer->SetTransform(laid);
+  initializer->SetImage(fixed);
+  initializer->SetTransformDomainMeshSize(mesh);
+  initializer->InitializeTransform();
+  EXPECT_EQ(bspline->GetTransformDomainMeshSize(), mesh);
+  for (unsigned int d = 0; d < 3; ++d)
+  {
+    // The initializer lays its domain in single precision.
+    EXPECT_NEAR(bspline->GetTransformDomainOrigin()[d], laid->GetTransformDomainOrigin()[d], 1e-6);
+    EXPECT_NEAR(
+      bspline->GetTransformDomainPhysicalDimensions()[d], laid->GetTransformDomainPhysicalDimensions()[d], 1e-6);
+  }
+  EXPECT_LT(OffItsBSpline(filter, fixed), 1e-4) << "the dense field is the BSplineTransform's (mm)";
+
+  itk::Vector<double, 3> expected;
+  for (unsigned int r = 0; r < 3; ++r)
+  {
+    double v = 0.0;
+    for (unsigned int c = 0; c < 3; ++c)
+      v += direction[r][c] * spacing[c] * ((c == 0) ? tx : (c == 1) ? ty : tz);
+    expected[r] = v;
+  }
+  const auto err = InteriorMeanError(filter->GetDisplacementField(), AdamStageField(expected, 20), 6);
+  for (unsigned int d = 0; d < 3; ++d)
+    EXPECT_LT(err[d], 0.3) << "axis " << d << " displacement off (mm)";
+
+  // Axes flipped as an image read from RAS has them, and a region that starts off zero.
+  ImageType::DirectionType flipped;
+  flipped.SetIdentity();
+  flipped[0][0] = flipped[1][1] = -1.0;
+  ImageType::IndexType offset;
+  offset[0] = 5;
+  offset[1] = -3;
+  offset[2] = 2;
+  auto shifted = [&](const ImageType * image) {
+    auto                  out = ImageType::New();
+    ImageType::RegionType region = image->GetLargestPossibleRegion();
+    region.SetIndex(offset);
+    out->SetRegions(region);
+    out->SetSpacing(image->GetSpacing());
+    out->SetDirection(flipped);
+    out->SetPixelContainer(const_cast<ImageType *>(image)->GetPixelContainer());
+    return out;
+  };
+  const auto flippedFixed = shifted(fixed);
+  auto       other = TorchAdamFilterType::New();
+  other->SetFixedImage(flippedFixed);
+  other->SetMovingImage(shifted(moving));
+  other->SetGridShrinkFactor(2);
+  other->BSplineGridOn();
+  other->SetNumberOfIterations(30);
+  other->SetLearningRate(0.2);
+  other->Update();
+  EXPECT_LT(OffItsBSpline(other, flippedFixed), 1e-4) << "flipped axes and a shifted region (mm)";
+}
+
+// A B-spline starts from an initial field taken at its nodes' places: with no iteration, a field linear in the place
+// comes back as it is, in millimetres along an oblique, anisotropic geometry (but where a node lies past the image,
+// whose field is held at the border).
+TEST(ImpactTorchAdam, ABSplineGridStartsFromTheInitialField)
+{
+  ImageType::DirectionType direction;
+  direction.SetIdentity();
+  direction[0][0] = direction[1][1] = std::cos(0.30);
+  direction[0][1] = -std::sin(0.30);
+  direction[1][0] = std::sin(0.30);
+  ImageType::SpacingType spacing;
+  spacing[0] = 1.3;
+  spacing[1] = 0.8;
+  spacing[2] = 1.1;
+  auto fixed = MakeTorchAdamPattern(20, 0, 0, 0, spacing, direction);
+  auto start = TorchAdamFieldType::New();
+  start->CopyInformation(fixed);
+  start->SetRegions(fixed->GetLargestPossibleRegion());
+  start->Allocate();
+  auto linear = [](const ImageType::IndexType & index) {
+    TorchAdamFieldType::PixelType u;
+    u[0] = 0.5 + 0.05 * index[0];
+    u[1] = -0.25 + 0.02 * index[1] - 0.03 * index[2];
+    u[2] = 0.1 * index[2];
+    return u;
+  };
+  itk::ImageRegionIteratorWithIndex<TorchAdamFieldType> it(start, start->GetLargestPossibleRegion());
+  for (it.GoToBegin(); !it.IsAtEnd(); ++it)
+    it.Set(linear(it.GetIndex()));
+
+  auto filter = TorchAdamFilterType::New();
+  filter->SetFixedImage(fixed);
+  filter->SetMovingImage(fixed);
+  filter->SetInitialDisplacementField(start);
+  filter->SetGridShrinkFactor(2);
+  filter->BSplineGridOn();
+  filter->SetNumberOfIterations(0);
+  filter->Update();
+  double gap = 0.0;
+  for (it.GoToBegin(); !it.IsAtEnd(); ++it)
+  {
+    const auto index = it.GetIndex();
+    bool       interior = true;
+    for (unsigned int d = 0; d < 3; ++d)
+      interior = interior && index[d] >= 4 && index[d] < 16;
+    if (interior)
+      for (unsigned int d = 0; d < 3; ++d)
+        gap = Worse(gap, std::abs(static_cast<double>(filter->GetOutput()->GetPixel(index)[d] - it.Get()[d])));
+  }
+  EXPECT_LT(gap, 1e-4) << "the initial field, linear, comes back as it is (mm)";
 }
 
 // Recover the same translation, but with the similarity computed on IMPACT deep features

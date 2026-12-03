@@ -28,6 +28,7 @@
 #include <itkImage.h>
 #include <itkVector.h>
 #include <itkDisplacementFieldTransform.h>
+#include <itkBSplineTransform.h>
 #include <itkTransform.h>
 #include <itkImpactModelConfiguration.h>
 #include <itkImpactLossNormalization.h>
@@ -95,6 +96,7 @@ public:
   using FixedImageType = TFixedImage;
   using MovingImageType = TMovingImage;
   using DisplacementFieldTransformType = DisplacementFieldTransform<float, ImageDimension>;
+  using BSplineTransformType = BSplineTransform<double, ImageDimension, 3>;
   using WarpedImageType = Image<float, ImageDimension>;
 
   /** Set/Get the fixed image. Its grid (size, spacing, origin, direction) defines the
@@ -226,6 +228,14 @@ public:
    * (B-spline-like control-point smoothing), in control cells. Default 0. */
   itkSetMacro(ControlGridSmoothingIterations, unsigned int);
   itkGetConstMacro(ControlGridSmoothingIterations, unsigned int);
+  /** Parametrize the field by a cubic B-spline, elastix's transform, rather than by the cells of the control grid:
+   * the coefficients of ITK's BSplineTransform over the fixed image, on the lattice BSplineTransformInitializer lays
+   * with as many cells as the control grid along every axis (its nodes three more), indexed along the image's axes. The
+   * loss and the regularizer read the field at the cells' centres, the output at the voxels, and GetBSplineTransform()
+   * returns it. The basis smooths the field: ControlGridSmoothingIterations must be 0. Default off. */
+  itkSetMacro(BSplineGrid, bool);
+  itkGetConstMacro(BSplineGrid, bool);
+  itkBooleanMacro(BSplineGrid);
   /** In feature mode, re-extract the moving feature maps from the currently-warped moving image
    * every this many Adam iterations. Helps large deformations, where warping a precomputed feature
    * map diverges from the features of the warped image. <= 0 extracts once (disabled). Default -1. */
@@ -402,6 +412,12 @@ public:
   DisplacementFieldTransformType *
   GetControlGridTransform();
 
+  /** With BSplineGrid: the registration's field as ITK's BSplineTransform (fixed to moving, millimetres), the map the
+   * dense output holds at every voxel; nullptr otherwise. Solves the registration if it has not run, or if the filter
+   * changed since: by regions without allocating the dense field (a whole-image run produces it). */
+  BSplineTransformType *
+  GetBSplineTransform();
+
   /** The total (similarity + regularization) loss recorded at each Adam iteration. */
   const std::vector<double> &
   GetMetricValuesPerIteration() const
@@ -458,6 +474,7 @@ private:
   double        m_RegularizationWeight{ 1.25 };
   unsigned int  m_GridShrinkFactor{ 1 };
   unsigned int  m_ControlGridSmoothingIterations{ 0 };
+  bool          m_BSplineGrid{ false };
   int           m_FeatureMapUpdateInterval{ -1 };
   bool          m_NormalizeLosses{ true };
   unsigned int  m_LNCCKernel{ 5 };
@@ -486,6 +503,11 @@ private:
   std::vector<double>                              m_MetricValuesPerIteration;
   typename DisplacementFieldType::Pointer          m_ControlGrid{ nullptr };
   typename DisplacementFieldTransformType::Pointer m_ControlGridTransform{ nullptr };
+  typename BSplineTransformType::Pointer           m_BSplineTransform{ nullptr };
+  // By regions with BSplineGrid: the nodes in millimetres (with the cell grid's border) and a cell's width in voxels
+  // along each axis (tensor order), from which the output and, when asked, m_BSplineTransform are made.
+  typename DisplacementFieldType::Pointer m_BSplineNodes{ nullptr };
+  std::vector<double>                     m_BSplineCell;
 };
 
 } // end namespace itk

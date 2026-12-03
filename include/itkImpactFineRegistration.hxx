@@ -196,6 +196,171 @@ SmoothControlField(torch::Tensor control, unsigned int passes)
   return control;
 }
 
+/** How far ITK's BSplineTransformInitializer lays a B-spline's domain past the outer faces of the image's voxels, in
+ * voxels (its BSplineTransformDomainEpsilon). */
+constexpr double BSplineDomainMargin = 0.125;
+
+/** The cubic B-spline lattice BSplineTransformInitializer lays over an image -- its domain the outer faces of the
+ * image's voxels and BSplineDomainMargin past them, cut into `cells` cells along each axis -- indexed along the image's
+ * own axes, in torch order (z, y, x), from the first voxel of its region: a cell's width in voxels and the nodes,
+ * three more than the cells, node j lying j - 1 cells past the domain's start. ConvexAdam's cell c pools the `pool`
+ * voxels from c * pool on, and the loss reads the field at their centre. */
+struct BSplineLattice
+{
+  std::vector<double>  cell;
+  std::vector<int64_t> nodes;
+  std::vector<int64_t> pool;
+
+  BSplineLattice() = default;
+  BSplineLattice(const std::vector<int64_t> & spatial,
+                 const std::vector<int64_t> & cells,
+                 const std::vector<int64_t> & shrink)
+  {
+    for (size_t a = 0; a < spatial.size(); ++a)
+    {
+      cell.push_back((static_cast<double>(spatial[a]) + 2.0 * BSplineDomainMargin) / static_cast<double>(cells[a]));
+      nodes.push_back(cells[a] + 3);
+      pool.push_back(std::min(shrink[a], spatial[a]));
+    }
+  }
+
+  /** Where node j lies along torch axis `a`, a continuous index. */
+  double
+  Place(unsigned int a, int64_t j) const
+  {
+    return -0.5 - BSplineDomainMargin + static_cast<double>(j - 1) * cell[a];
+  }
+
+  /** The weights {points, count} of the nodes [first, first + count) along torch axis `a` at the continuous indices
+   * `at` ({points}, double), in single precision on `device`. */
+  torch::Tensor
+  Weights(unsigned int a, const torch::Tensor & at, int64_t first, int64_t count, const torch::Device & device) const
+  {
+    const torch::Tensor t = ((at + 0.5 + BSplineDomainMargin) / cell[a] + 1.0).unsqueeze(1) -
+                            torch::arange(first, first + count, at.options());
+    const torch::Tensor d = t.abs();
+    return torch::where(d < 1,
+                        (4 - 6 * d.pow(2) + 3 * d.pow(3)) / 6,
+                        torch::where(d < 2, (2 - d).pow(3) / 6, torch::zeros_like(d)))
+      .to(torch::kFloat32)
+      .to(device);
+  }
+
+  /** ... at the centres of the cells [c0, c1). */
+  torch::Tensor
+  AtCells(unsigned int a, int64_t c0, int64_t c1, int64_t first, int64_t count, const torch::Device & device) const
+  {
+    const torch::Tensor centres =
+      torch::arange(c0, c1, torch::kFloat64) * static_cast<double>(pool[a]) + 0.5 * static_cast<double>(pool[a] - 1);
+    return Weights(a, centres, first, count, device);
+  }
+
+  /** ... at the voxels [v0, v1). */
+  torch::Tensor
+  AtVoxels(unsigned int a, int64_t v0, int64_t v1, int64_t first, int64_t count, const torch::Device & device) const
+  {
+    return Weights(a, torch::arange(v0, v1, torch::kFloat64), first, count, device);
+  }
+
+  /** Each axis' weights of every node at the centres of all `cells`, or at all `voxels`. */
+  std::vector<torch::Tensor>
+  Every(const std::vector<int64_t> & extent, bool voxels, const torch::Device & device) const
+  {
+    std::vector<torch::Tensor> weights;
+    for (unsigned int a = 0; a < extent.size(); ++a)
+    {
+      weights.push_back(voxels ? AtVoxels(a, 0, extent[a], 0, nodes[a], device)
+                               : AtCells(a, 0, extent[a], 0, nodes[a], device));
+    }
+    return weights;
+  }
+
+  /** Each axis' weights {nodes, extent} of the voxels' values at the nodes' places, linearly interpolated and held at
+   * the image's border: a field on the voxels contracted with them gives the nodes the field at their places, the
+   * coefficients a B-spline starts from (exact for a field linear in the place). */
+  std::vector<torch::Tensor>
+  Linear(const std::vector<int64_t> & extent, const torch::Device & device) const
+  {
+    std::vector<torch::Tensor> weights;
+    for (unsigned int a = 0; a < extent.size(); ++a)
+    {
+      const torch::Tensor places =
+        (-0.5 - BSplineDomainMargin + (torch::arange(nodes[a], torch::kFloat64) - 1.0) * cell[a])
+          .clamp(0.0, static_cast<double>(extent[a] - 1));
+      const torch::Tensor w = (1.0 - (places.unsqueeze(1) - torch::arange(extent[a], torch::kFloat64)).abs());
+      weights.push_back(w.clamp_min(0.0).to(torch::kFloat32).to(device));
+    }
+    return weights;
+  }
+
+  /** Lay `transform`'s domain over `image`, along its axes. */
+  template <typename TBSpline, typename TImage>
+  void
+  Lay(TBSpline * transform, const TImage * image) const
+  {
+    constexpr unsigned int                    Dim = TImage::ImageDimension;
+    typename TBSpline::MeshSizeType           mesh;
+    typename TBSpline::PhysicalDimensionsType extent;
+    ContinuousIndex<double, Dim>              corner;
+    const auto &                              region = image->GetLargestPossibleRegion();
+    for (unsigned int d = 0; d < Dim; ++d)
+    {
+      const unsigned int a = Dim - 1 - d;
+      mesh[d] = static_cast<SizeValueType>(nodes[a] - 3);
+      extent[d] = cell[a] * static_cast<double>(mesh[d]) * image->GetSpacing()[d];
+      corner[d] = static_cast<double>(region.GetIndex()[d]) - 0.5 - BSplineDomainMargin;
+    }
+    typename TBSpline::OriginType origin;
+    image->TransformContinuousIndexToPhysicalPoint(corner, origin);
+    transform->SetTransformDomainOrigin(origin);
+    transform->SetTransformDomainDirection(image->GetDirection());
+    transform->SetTransformDomainPhysicalDimensions(extent);
+    transform->SetTransformDomainMeshSize(mesh);
+  }
+};
+
+/** `nodes` {1, Dim, nodes...} contracted along every spatial axis with that axis' weights {points, nodes}: the field
+ * {1, Dim, points...} they give. */
+inline torch::Tensor
+ContractNodes(torch::Tensor nodes, const std::vector<torch::Tensor> & weights)
+{
+  for (const torch::Tensor & w : weights) // each contraction moves its axis last: they come out in order
+  {
+    nodes = torch::tensordot(nodes, w, { 2 }, { 1 });
+  }
+  return nodes;
+}
+
+/** `transform`'s coefficients, its domain laid, from `nodes` {1, Dim, nodes...}: the field in voxels, components in
+ * torch order, taken to millimetres along `image`'s axes. Written into the coefficient images, which hold the
+ * transform's parameters: nothing else the size of the grid is allocated, save `nodes` brought to the host. */
+template <typename TBSpline, typename TImage>
+void
+SetBSplineCoefficients(TBSpline * transform, const torch::Tensor & nodes, const TImage * image)
+{
+  constexpr unsigned int Dim = TImage::ImageDimension;
+  const torch::Tensor    values = nodes.detach().to(torch::kCPU).contiguous(); // a mapped grid stays where it is
+  const int64_t          count = values.numel() / Dim;
+  const float *          v = values.data_ptr<float>();
+  const auto &           direction = image->GetDirection();
+  const auto &           spacing = image->GetSpacing();
+  const auto             coefficients = transform->GetCoefficientImages();
+  for (unsigned int d = 0; d < Dim; ++d) // a node's place is its ITK index, x fastest, as in its coefficient image
+  {
+    double * const out = coefficients[d]->GetBufferPointer();
+    for (int64_t k = 0; k < count; ++k)
+    {
+      double millimetres = 0.0;
+      for (unsigned int e = 0; e < Dim; ++e)
+      {
+        millimetres += direction[d][e] * spacing[e] * static_cast<double>(v[(Dim - 1 - e) * count + k]);
+      }
+      out[k] = millimetres;
+    }
+  }
+  transform->Modified();
+}
+
 } // namespace Impact
 
 template <typename TFixedImage, typename TMovingImage>
@@ -268,6 +433,10 @@ template <typename TFixedImage, typename TMovingImage>
 void
 ImpactFineRegistration<TFixedImage, TMovingImage>::GenerateData()
 {
+  if (m_BSplineGrid && m_ControlGridSmoothingIterations > 0)
+  {
+    itkExceptionMacro("BSplineGrid smooths the field by its basis: set ControlGridSmoothingIterations to 0.");
+  }
   if (m_RegionSize > 0)
   {
     // The out-of-core run: solved once, then the requested region of the dense field is interpolated from the
@@ -348,12 +517,25 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::GenerateData()
   {
     coarseSpatial[d] = std::max<int64_t>(1, spatial[d] / shrink[d]);
   }
+  // With BSplineGrid, theta holds the coefficients of ITK's BSplineTransform over the fixed image, a cell of its a
+  // cell of the control grid: the cells' centres and the voxels read them through its basis.
+  Impact::BSplineLattice     lattice;
+  std::vector<torch::Tensor> atCells, atVoxels;
+  m_BSplineNodes = nullptr;
+  if (m_BSplineGrid)
+  {
+    m_BSplineTransform = BSplineTransformType::New();
+    lattice = Impact::BSplineLattice(spatial, coarseSpatial, shrink);
+    lattice.Lay(m_BSplineTransform.GetPointer(), m_FixedImage.GetPointer());
+    atCells = lattice.Every(coarseSpatial, false, device);
+    atVoxels = lattice.Every(spatial, true, device);
+  }
   std::vector<int64_t> fieldShape;
   fieldShape.push_back(1);
   fieldShape.push_back(static_cast<int64_t>(ImageDimension));
-  for (auto s : coarseSpatial)
+  for (unsigned int d = 0; d < ImageDimension; ++d)
   {
-    fieldShape.push_back(s);
+    fieldShape.push_back(m_BSplineGrid ? lattice.nodes[d] : coarseSpatial[d]);
   }
   torch::Tensor theta;
   if (m_InitialDisplacementField.IsNotNull())
@@ -364,7 +546,11 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::GenerateData()
     }
     torch::Tensor initField = Impact::DisplacementToVoxelField<ImageDimension>(
       m_InitialDisplacementField, m_FixedImage->GetSpacing(), m_FixedImage->GetDirection(), device); // voxels
-    if (coarseSpatial != spatial)
+    if (m_BSplineGrid) // each node the field at its place
+    {
+      initField = Impact::ContractNodes(initField, lattice.Linear(spatial, device));
+    }
+    else if (coarseSpatial != spatial)
     {
       if constexpr (ImageDimension == 3)
         initField = torch::nn::functional::interpolate(initField,
@@ -400,7 +586,8 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::GenerateData()
     F::GridSampleFuncOptions().mode(torch::kBilinear).padding_mode(torch::kBorder).align_corners(false);
 
   auto smoothControl = [&](const torch::Tensor & control) {
-    return Impact::SmoothControlField<ImageDimension>(control, m_ControlGridSmoothingIterations);
+    return m_BSplineGrid ? Impact::ContractNodes(control, atCells)
+                         : Impact::SmoothControlField<ImageDimension>(control, m_ControlGridSmoothingIterations);
   };
 
   // Resize a displacement field {1, N, ...} to a target spatial size (identity if already equal).
@@ -430,7 +617,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::GenerateData()
   // smoothing passes then trilinear/bilinear upsampling to the full image grid. With
   // GridShrinkFactor==1 and no smoothing this is the identity.
   auto controlGridToFullField = [&](const torch::Tensor & control) -> torch::Tensor {
-    return resizeField(smoothControl(control), spatial);
+    return m_BSplineGrid ? Impact::ContractNodes(control, atVoxels) : resizeField(smoothControl(control), spatial);
   };
 
   // The moving image (or its mask's share) warped by a full-resolution field in voxels, what the returned field means:
@@ -1084,8 +1271,10 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::GenerateData()
         // The field the patches are warped by. Every batch below back-propagates into this detached leaf, and its
         // accumulated gradient crosses the smoothing passes to the control grid once, at the end: the smoothing's graph
         // is shared by every batch of every model, and a backward frees the graph it runs through.
-        const torch::Tensor smoothedControl = smoothControl(theta); // graph to theta
-        torch::Tensor       smoothed = smoothedControl.detach().requires_grad_(true);
+        // A B-spline is read at the points through its values at the voxels.
+        const torch::Tensor smoothedControl =
+          m_BSplineGrid ? controlGridToFullField(theta) : smoothControl(theta); // graph to theta
+        torch::Tensor smoothed = smoothedControl.detach().requires_grad_(true);
         smoothed.mutable_grad() = torch::zeros_like(smoothed);
         int64_t voxels = 1;
         for (const int64_t extent : spatial)
@@ -1604,6 +1793,10 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::GenerateData()
     torch::NoGradGuard noGrad;
     m_ControlGrid = Impact::BuildCellGrid<ImageDimension>(smoothControl(theta), m_FixedImage.GetPointer());
     m_ControlGridTransform = nullptr;
+    if (m_BSplineGrid)
+    {
+      Impact::SetBSplineCoefficients(m_BSplineTransform.GetPointer(), theta, m_FixedImage.GetPointer());
+    }
   }
 
   // ---- 6. Warped moving image on the fixed grid (for inspection). ----
@@ -1619,14 +1812,10 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::GenerateData()
 
   ImageRegionIteratorWithIndex<WarpedImageType> wit(m_WarpedMovingImage,
                                                     m_WarpedMovingImage->GetLargestPossibleRegion());
-  for (wit.GoToBegin(); !wit.IsAtEnd(); ++wit)
+  // The region in its own order, x fastest: the tensor's, wherever the region starts.
+  size_t base = 0;
+  for (wit.GoToBegin(); !wit.IsAtEnd(); ++wit, ++base)
   {
-    const auto idx = wit.GetIndex();
-    size_t     base = 0;
-    for (unsigned int t = 0; t < ImageDimension; ++t)
-    {
-      base = base * static_cast<size_t>(spatial[t]) + static_cast<size_t>(idx[ImageDimension - 1 - t]);
-    }
     wit.Set(wPtr[base]);
   }
 }
@@ -1653,10 +1842,102 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::GetControlGridTransform() -> 
 }
 
 template <typename TFixedImage, typename TMovingImage>
+auto
+ImpactFineRegistration<TFixedImage, TMovingImage>::GetBSplineTransform() -> BSplineTransformType *
+{
+  if (!m_BSplineGrid)
+  {
+    return nullptr;
+  }
+  // Solved, or solved again if the filter changed since, for one voxel of the output: by regions, without the dense
+  // field.
+  this->UpdateOutputInformation();
+  typename DisplacementFieldType::RegionType one = this->GetOutput()->GetLargestPossibleRegion();
+  one.SetSize(DisplacementFieldType::SizeType::Filled(1));
+  this->GetOutput()->SetRequestedRegion(one);
+  this->Update();
+  if (m_BSplineTransform.IsNull() && m_BSplineNodes.IsNotNull())
+  {
+    // By regions: ITK's transform laid over the nodes the run left, once asked for; its coefficients are in memory.
+    Impact::BSplineLattice lattice;
+    lattice.cell = m_BSplineCell;
+    const auto & size = m_BSplineNodes->GetLargestPossibleRegion().GetSize();
+    for (unsigned int a = 0; a < ImageDimension; ++a)
+    {
+      lattice.nodes.push_back(static_cast<int64_t>(size[ImageDimension - 1 - a]) - 2 * Impact::CellGridBorder);
+    }
+    m_BSplineTransform = BSplineTransformType::New();
+    lattice.Lay(m_BSplineTransform.GetPointer(), m_FixedImage.GetPointer());
+    typename DisplacementFieldType::RegionType inner = m_BSplineNodes->GetLargestPossibleRegion();
+    inner.ShrinkByRadius(Impact::CellGridBorder);
+    const auto                                      coefficients = m_BSplineTransform->GetCoefficientImages();
+    ImageRegionConstIterator<DisplacementFieldType> node(m_BSplineNodes, inner);
+    for (SizeValueType k = 0; !node.IsAtEnd(); ++node, ++k) // raster order, x fastest, in both
+    {
+      for (unsigned int d = 0; d < ImageDimension; ++d)
+      {
+        coefficients[d]->GetBufferPointer()[k] = node.Get()[d];
+      }
+    }
+    m_BSplineTransform->Modified();
+  }
+  return m_BSplineTransform.GetPointer();
+}
+
+template <typename TFixedImage, typename TMovingImage>
 void
 ImpactFineRegistration<TFixedImage, TMovingImage>::DynamicThreadedGenerateData(
   const typename Superclass::OutputImageRegionType & region)
 {
+  if (m_BSplineGrid) // the B-spline evaluated on its nodes at every voxel, as ITK's transform evaluates it
+  {
+    constexpr unsigned int Dim = ImageDimension;
+    const auto &           start = m_FixedImage->GetLargestPossibleRegion().GetIndex();
+    const auto * const     nodes = m_BSplineNodes->GetBufferPointer();
+    const auto &           strides = m_BSplineNodes->GetOffsetTable();
+    ImageRegionIteratorWithIndex<DisplacementFieldType> it(this->GetOutput(), region);
+    for (it.GoToBegin(); !it.IsAtEnd(); ++it)
+    {
+      std::array<OffsetValueType, Dim>       first;
+      std::array<std::array<double, 4>, Dim> weights;
+      for (unsigned int d = 0; d < Dim; ++d) // the voxel's place in nodes: node j lies j - 1 cells past the domain's start
+      {
+        const double u = (static_cast<double>(it.GetIndex()[d] - start[d]) + 0.5 + Impact::BSplineDomainMargin) /
+                           m_BSplineCell[Dim - 1 - d] +
+                         1.0;
+        const auto j0 = static_cast<OffsetValueType>(std::floor(u)) - 1;
+        first[d] = j0 + Impact::CellGridBorder;
+        for (unsigned int k = 0; k < 4; ++k)
+        {
+          const double t = std::abs(u - static_cast<double>(j0 + k));
+          weights[d][k] = t < 1.0 ? (4.0 - 6.0 * t * t + 3.0 * t * t * t) / 6.0 : t < 2.0 ? std::pow(2.0 - t, 3) / 6.0 : 0.0;
+        }
+      }
+      std::array<double, Dim> sum{};
+      for (unsigned int n = 0; n < (1u << (2 * Dim)); ++n) // the 4^Dim nodes, two bits of n an axis
+      {
+        double          w = 1.0;
+        OffsetValueType offset = 0;
+        for (unsigned int d = 0; d < Dim; ++d)
+        {
+          const unsigned int k = (n >> (2 * d)) & 3u;
+          w *= weights[d][k];
+          offset += (first[d] + static_cast<OffsetValueType>(k)) * strides[d];
+        }
+        for (unsigned int c = 0; c < Dim; ++c)
+        {
+          sum[c] += w * static_cast<double>(nodes[offset][c]);
+        }
+      }
+      typename DisplacementFieldType::PixelType value;
+      for (unsigned int c = 0; c < Dim; ++c)
+      {
+        value[c] = static_cast<float>(sum[c]);
+      }
+      it.Set(value);
+    }
+    return;
+  }
   Impact::InterpolateCellGrid<ImageDimension>(
     m_ControlGrid.GetPointer(), m_FixedImage.GetPointer(), this->GetOutput(), region);
 }
@@ -1740,6 +2021,74 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
   std::vector<int64_t> componentShape(Dim + 2, 1);
   componentShape[1] = static_cast<int64_t>(Dim);
   const torch::Tensor voxelsToCells = torch::tensor(cellsPerVoxel, torch::kFloat32).view(componentShape).to(device);
+  // With BSplineGrid the control grid holds the B-spline's nodes, three more than the cells along every axis. A cell
+  // is at least as wide as ConvexAdam's pool, whose cells cover no more than the image, so the centre of cell c lies
+  // less than a node short of where an exact tiling would put it: it reads nodes c - 1 to c + 3 (c to c + 3 when the
+  // pool tiles the image), and a window of cells [c0, c1) the nodes [c0 - 1, c1 + 3) within the grid. A unit steps
+  // the nodes from its first cell on, up to its last, and past it to the grid's end for a unit at its end. A window of
+  // the field holds the nodes: the cells' values and the voxels' come from them.
+  Impact::BSplineLattice lattice;
+  std::vector<int64_t>   counts = cells; // the control grid's extent: its cells, or its nodes
+  m_BSplineTransform = nullptr;
+  m_BSplineNodes = nullptr;
+  if (m_BSplineGrid)
+  {
+    lattice = Impact::BSplineLattice(spatial, cells, shrink);
+    counts = lattice.nodes;
+  }
+  const int64_t controlReach = m_BSplineGrid ? 3 : static_cast<int64_t>(m_ControlGridSmoothingIterations);
+  auto          nodeStart = [&](int64_t c0) { return m_BSplineGrid ? std::max<int64_t>(c0 - 1, 0) : c0; };
+  auto          nodesOf = [&](const Impact::CellBox & window) { // the part of the control grid a window reads
+    Impact::CellBox read = window;
+    for (unsigned int d = 0; m_BSplineGrid && d < Dim; ++d)
+    {
+      read.cell0[d] = nodeStart(window.cell0[d]);
+      read.cell1[d] += 3;
+    }
+    return read;
+  };
+  auto ownNodesOf = [&](const Impact::CellBox & unit) { // the part of the control grid a unit steps
+    Impact::CellBox own = unit;
+    for (unsigned int d = 0; m_BSplineGrid && d < Dim; ++d)
+    {
+      own.cell1[d] += unit.cell1[d] == cells[d] ? 3 : 0;
+    }
+    return own;
+  };
+  // The window of the field nodesOf reads for the cells from `origin` on: its cells' values.
+  auto cellsOf = [&](const torch::Tensor & field, const std::vector<int64_t> & origin) {
+    if (!m_BSplineGrid)
+    {
+      return field;
+    }
+    std::vector<torch::Tensor> rows;
+    for (unsigned int d = 0; d < Dim; ++d)
+    {
+      const int64_t first = nodeStart(origin[d]);
+      const int64_t nodes = field.size(2 + static_cast<int64_t>(d));
+      rows.push_back(lattice.AtCells(d, origin[d], first + nodes - 3, first, nodes, device));
+    }
+    return Impact::ContractNodes(field, rows);
+  };
+  // ... its values at the voxels [lo, hi), resized to the image as the whole-image run resizes it. The nodes of a
+  // window of cells hold every voxel the cells' interpolation reads: a voxel between the centres of cells c and c + 1
+  // reads nodes c - 1 to c + 4.
+  auto voxelsOf = [&](const torch::Tensor &        field,
+                      const std::vector<int64_t> & origin,
+                      const std::vector<int64_t> & lo,
+                      const std::vector<int64_t> & hi) {
+    if (!m_BSplineGrid)
+    {
+      return Impact::ResizeRegion<Dim>(field, origin, cells, spatial, lo, hi, "ImpactFineRegistration");
+    }
+    std::vector<torch::Tensor> rows;
+    for (unsigned int d = 0; d < Dim; ++d)
+    {
+      rows.push_back(
+        lattice.AtVoxels(d, lo[d], hi[d], nodeStart(origin[d]), field.size(2 + static_cast<int64_t>(d)), device));
+    }
+    return Impact::ContractNodes(field, rows);
+  };
   const std::vector<int64_t> regionVoxels(Dim, static_cast<int64_t>(m_RegionSize));
   std::vector<int64_t>       perBox(Dim);
   for (unsigned int d = 0; d < Dim; ++d)
@@ -2018,25 +2367,51 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
   // The field {n, Dim} at `positions` ({n, Dim}, voxels of the fixed grid in tensor order), in voxels: the smoothed
   // control field of the cells from `origin` on read there as the whole-image run reads it at a patch's voxels, its
   // values at the first and last cell centres past them.
-  auto fieldAtPoints =
-    [&](const torch::Tensor & smoothed, const std::vector<int64_t> & origin, const torch::Tensor & positions) {
-      std::vector<int64_t> stop(Dim), shape(Dim + 2, 1);
-      std::vector<double>  toCellsScale(Dim), last(Dim);
+  auto fieldAtPoints = [&](const torch::Tensor &        smoothed,
+                           const std::vector<int64_t> & origin,
+                           const torch::Tensor &        positions) {
+    std::vector<int64_t> stop(Dim), shape(Dim + 2, 1);
+    if (m_BSplineGrid) // its values at the voxels around the points, interpolated linearly, held at the image's border
+    {
+      std::vector<double> last(Dim);
       for (unsigned int d = 0; d < Dim; ++d)
       {
-        stop[d] = origin[d] + smoothed.size(2 + static_cast<int64_t>(d));
-        toCellsScale[d] = static_cast<double>(cells[d]) / static_cast<double>(spatial[d]);
-        last[d] = static_cast<double>(cells[d] - 1);
+        last[d] = static_cast<double>(spatial[d] - 1);
       }
       shape[1] = static_cast<int64_t>(Dim);
       shape[Dim + 1] = positions.size(0);
-      const torch::Tensor q = torch::minimum(
-        ((positions + 0.5) * torch::tensor(toCellsScale, torch::kFloat64).to(onDevice) - 0.5).clamp_min(0.0),
-        torch::tensor(last, torch::kFloat64).to(onDevice));
-      return F::grid_sample(smoothed, gridIn(q.t().reshape(shape), origin, stop), sampleOpts)
+      const torch::Tensor q =
+        torch::minimum(positions.clamp_min(0.0), torch::tensor(last, torch::kFloat64).to(positions.options()));
+      std::vector<int64_t> lo(Dim), hi(Dim);
+      {
+        const torch::Tensor bounds =
+          torch::stack({ std::get<0>(q.min(0)), std::get<0>(q.max(0)) }, 0).to(torch::kCPU, torch::kFloat64);
+        for (unsigned int d = 0; d < Dim; ++d)
+        {
+          lo[d] = static_cast<int64_t>(std::floor(bounds[0][d].template item<double>()));
+          hi[d] = std::min(static_cast<int64_t>(std::floor(bounds[1][d].template item<double>())) + 2, spatial[d]);
+        }
+      }
+      return F::grid_sample(voxelsOf(smoothed, origin, lo, hi), gridIn(q.t().reshape(shape), lo, hi), sampleOpts)
         .reshape({ static_cast<int64_t>(Dim), positions.size(0) })
         .t();
-    };
+    }
+    std::vector<double> toCellsScale(Dim), last(Dim);
+    for (unsigned int d = 0; d < Dim; ++d)
+    {
+      stop[d] = origin[d] + smoothed.size(2 + static_cast<int64_t>(d));
+      toCellsScale[d] = static_cast<double>(cells[d]) / static_cast<double>(spatial[d]);
+      last[d] = static_cast<double>(cells[d] - 1);
+    }
+    shape[1] = static_cast<int64_t>(Dim);
+    shape[Dim + 1] = positions.size(0);
+    const torch::Tensor q = torch::minimum(
+      ((positions + 0.5) * torch::tensor(toCellsScale, torch::kFloat64).to(onDevice) - 0.5).clamp_min(0.0),
+      torch::tensor(last, torch::kFloat64).to(onDevice));
+    return F::grid_sample(smoothed, gridIn(q.t().reshape(shape), origin, stop), sampleOpts)
+      .reshape({ static_cast<int64_t>(Dim), positions.size(0) })
+      .t();
+  };
   // What `read` gives, warped by the field: at each voxel x of `span`, read at x + u(x), the smoothed control field
   // `smoothed` of the cells from `origin` on resized to the image as the whole-image run resizes it. {1, 1, span...}.
   auto warpedOn =
@@ -2047,9 +2422,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
         lo[d] = static_cast<int64_t>(span.GetIndex()[Dim - 1 - d] - fixedRegion.GetIndex()[Dim - 1 - d]);
         hi[d] = lo[d] + static_cast<int64_t>(span.GetSize()[Dim - 1 - d]);
       }
-      return readWarped(read,
-                        Impact::BoxIndices(lo, hi, device),
-                        Impact::ResizeRegion<Dim>(smoothed, origin, cells, spatial, lo, hi, "ImpactFineRegistration"));
+      return readWarped(read, Impact::BoxIndices(lo, hi, device), voxelsOf(smoothed, origin, lo, hi));
     };
 
   // ---- The feature models and distances. ----
@@ -2579,7 +2952,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
   // its gradient, Adam's two moments and the masks' cells, and a brick or a box at a time beside them. Measured in 3D
   // on the CPU and on CUDA, on 1 to 48 channels and 0 to 3 passes: a run held between 0.77 and 0.96 of that count,
   // the corners of the warp aside (0.80 to 0.82 with them, on one channel and one pass).
-  const auto smoothingPasses = static_cast<int64_t>(m_ControlGridSmoothingIterations);
+  const auto smoothingPasses = controlReach;
   const bool drawsCells = m_FixedMask.IsNotNull() || m_MovingMask.IsNotNull() || m_SamplingPercentage < 1.0;
   double     mapFloats = jacobian ? (sampledJacobian || swept ? 0.0 : 1.0) * channelCount : 2.0 * channelCount;
   for (unsigned int d = 0; swept && d < Dim; ++d)
@@ -2656,8 +3029,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
   }
   // What a unit's step reads around it: the field its cells and a spatial distance's halo read, in Static mode the
   // regularizer's next cell at least, with the smoothing's reach.
-  const int64_t reach = (jacobian ? fieldReach + lossHalo : std::max<int64_t>(1, lossHalo)) +
-                        static_cast<int64_t>(m_ControlGridSmoothingIterations);
+  const int64_t reach = (jacobian ? fieldReach + lossHalo : std::max<int64_t>(1, lossHalo)) + controlReach;
   // What a Jacobian step holds on the device for each voxel of its span: the warp (the position, the displacement and
   // the value, with their gradients) and the network's activations, forward and backward, measured on CUDA on the
   // probe region, else taken as four floats a channel at each layer's samples. On patches, the two images' reads; the
@@ -2730,8 +3102,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
                  std::min(cells[d], boxesASide * perBox[d] + 2 * (partReach + lossHalo)) * featureCellVoxels[d] +
                    2 * spanExtra[d]));
     }
-    return 4.0 * (static_cast<double>(Dim * (6 + m_ControlGridSmoothingIterations)) *
-                    brickCells(boxesASide, partReach + reach) +
+    return 4.0 * (static_cast<double>(Dim * (6 + controlReach)) * brickCells(boxesASide, partReach + reach) +
                   channelFloats * static_cast<double>(channelCount) * brickCells(boxesASide, partReach + lossHalo)) +
            voxelBytes * spanVoxels;
   };
@@ -2789,7 +3160,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
   // ---- The control grid {1, Dim, cells...} in voxels, warm-started from the initial field read at the
   // control points (any grid), else zero. ----
   std::vector<int64_t> thetaShape{ 1, static_cast<int64_t>(Dim) };
-  thetaShape.insert(thetaShape.end(), cells.begin(), cells.end());
+  thetaShape.insert(thetaShape.end(), counts.begin(), counts.end());
   torch::Tensor theta = atHome(thetaShape);
   if (m_InitialDisplacementField.IsNotNull())
   {
@@ -2805,10 +3176,15 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
     const auto &  direction = m_FixedImage->GetDirection();
     // Resizing the dense field to the control grid blends, along each axis, the two voxels around the cell's
     // centre. The field is read at those voxels: one given on a coarser grid is then its dense field, resized.
-    // The lower of the two along tensor axis d for cell c, and the upper one's share.
+    // The lower of the two along tensor axis d for cell c, and the upper one's share. A B-spline's node c takes the
+    // field at its place, held at the image's border, as the whole-image run starts it.
     auto voxelBelow = [&](unsigned int d, int64_t c, double & share) {
-      const double centre = std::max(
-        (static_cast<double>(c) + 0.5) * static_cast<double>(spatial[d]) / static_cast<double>(cells[d]) - 0.5, 0.0);
+      const double centre =
+        m_BSplineGrid
+          ? std::clamp(lattice.Place(d, c), 0.0, static_cast<double>(spatial[d] - 1))
+          : std::max((static_cast<double>(c) + 0.5) * static_cast<double>(spatial[d]) / static_cast<double>(cells[d]) -
+                       0.5,
+                     0.0);
       const int64_t below = std::min(static_cast<int64_t>(centre), spatial[d] - 1);
       share = centre - static_cast<double>(below);
       return below;
@@ -2816,8 +3192,11 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
     auto voxelAt = [&](unsigned int a, int64_t offset) {
       return fixedRegion.GetIndex()[a] + std::min(offset, static_cast<int64_t>(fixedRegion.GetSize()[a]) - 1);
     };
-    for (const Impact::CellBox & box : boxes)
+    const int64_t controlCount =
+      std::accumulate(counts.begin(), counts.end(), int64_t{ 1 }, std::multiplies<>()); // per component
+    for (const Impact::CellBox & cellBox : boxes)
     {
+      const Impact::CellBox box = ownNodesOf(cellBox); // the box's cells, or the nodes it steps
       // The field's region that holds the fixed voxels the box's cells blend, and a sample around for round-off.
       RegionType voxels;
       for (unsigned int a = 0; a < Dim; ++a)
@@ -2846,7 +3225,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
         std::array<double, Dim>  share{};
         for (unsigned int d = 0; d < Dim; ++d)
         {
-          flat = flat * cells[d] + cell[d];
+          flat = flat * counts[d] + cell[d];
           below[Dim - 1 - d] = voxelBelow(d, cell[d], share[Dim - 1 - d]);
         }
         Vector<double, Dim> u; // millimetres, ITK order
@@ -2887,7 +3266,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
             voxels += direction[r][a] * static_cast<double>(u[r]);
           }
           voxels /= fixedSpacing[a];
-          buffer[static_cast<size_t>(d) * cellCountTotal + flat] = static_cast<float>(voxels);
+          buffer[static_cast<size_t>(d) * controlCount + flat] = static_cast<float>(voxels);
         }
         more = false; // the next cell of the box, the last axis fastest
         for (int d = static_cast<int>(Dim) - 1; !more && d >= 0; --d)
@@ -2906,8 +3285,8 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
   torch::Tensor thetaRef = refreshes ? atHome(thetaShape) : torch::Tensor();
   // Epsilon weighs against the gradient per control cell, as in the dense run.
   const double adamEpsilon = m_Epsilon / static_cast<double>(std::max(1u, m_GridShrinkFactor));
-  auto         smoothControl = [&](const torch::Tensor & control) {
-    return Impact::SmoothControlField<Dim>(control, m_ControlGridSmoothingIterations);
+  auto         smoothControl = [&](const torch::Tensor & control) { // a B-spline's nodes are its field
+    return m_BSplineGrid ? control : Impact::SmoothControlField<Dim>(control, m_ControlGridSmoothingIterations);
   };
   // The diffusion regularizer over the differences along `ax` between `first` and `second` ({1, Dim, ...}, the
   // smoothed field at consecutive cells), over the count the dense mean divides by. `smoothed` holds the cells from
@@ -2940,7 +3319,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
       {
         continue;
       }
-      torch::Tensor along = smoothed;
+      torch::Tensor along = cellsOf(smoothed, origin);
       for (unsigned int d = 0; d < Dim; ++d)
       {
         if (d != ax)
@@ -3065,12 +3444,12 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
     }
     torch::NoGradGuard noGrad;
     thetaRef.copy_(theta.detach());
-    const std::vector<int64_t> around(Dim, fieldReach + static_cast<int64_t>(m_ControlGridSmoothingIterations));
+    const std::vector<int64_t> around(Dim, fieldReach + controlReach);
     // The field of the cells around `box`, and where it starts.
     auto fieldAround = [&](const Impact::CellBox & box) {
       const Impact::CellBox window = Impact::CellsAround(box, around, cells);
-      return std::make_pair(smoothControl(Impact::NarrowTo(thetaRef, window.cell0, window.cell1).to(device)),
-                            window.cell0);
+      const Impact::CellBox read = nodesOf(window);
+      return std::make_pair(smoothControl(Impact::NarrowTo(thetaRef, read.cell0, read.cell1).to(device)), window.cell0);
     };
     // The moving image the field now warps: its normalisations' statistics, and with PCA its features' mean.
     if (gathersNorms)
@@ -3114,13 +3493,15 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
       drawSubsets(channels);
       // The moving maps are read past a refresh's reference, the moving mask at the whole field.
       const torch::Tensor smoothed = smoothControl(theta);
-      const torch::Tensor displacement = (refreshes ? smoothControl(theta - thetaRef) : smoothed) * voxelsToCells;
-      torch::Tensor       counted = fixedOn;
+      const torch::Tensor displacement =
+        cellsOf(refreshes ? smoothControl(theta - thetaRef) : smoothed, wholeStart) * voxelsToCells;
+      torch::Tensor counted = fixedOn;
       if (movingShare.defined())
       {
         torch::NoGradGuard  noGrad;
         const torch::Tensor holds =
-          Impact::WarpMap<Dim>(movingShare, wholeStart, cells, base, smoothed.detach() * voxelsToCells) >= 0.5;
+          Impact::WarpMap<Dim>(
+            movingShare, wholeStart, cells, base, cellsOf(smoothed.detach(), wholeStart) * voxelsToCells) >= 0.5;
         counted = counted.defined() ? counted.logical_and(holds) : holds;
       }
       const torch::Tensor rows = drawRows(counted, wholeStart, cells);
@@ -3150,7 +3531,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
       if (theta.grad().defined())
       {
         ++adam.steps;
-        adam.StepCells(theta, theta.grad(), wholeStart, cells, device);
+        adam.StepCells(theta, theta.grad(), wholeStart, counts, device);
         theta.grad().zero_();
       }
       m_MetricValuesPerIteration.push_back(loss.template item<double>());
@@ -3301,12 +3682,13 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
         }
         return displacement;
       };
-      reading.displacement = readAt(residual.defined() ? residual : smoothed, reading.m0, reading.m1);
+      reading.displacement = readAt(cellsOf(residual.defined() ? residual : smoothed, origin), reading.m0, reading.m1);
       if (movingShare.defined())
       {
         torch::NoGradGuard   noGrad;
         std::vector<int64_t> s0 = reading.m0, s1 = reading.m1;
-        const torch::Tensor at = residual.defined() ? readAt(smoothed.detach(), s0, s1) : reading.displacement.detach();
+        const torch::Tensor  at =
+          residual.defined() ? readAt(cellsOf(smoothed.detach(), origin), s0, s1) : reading.displacement.detach();
         const torch::Tensor holds =
           Impact::WarpMap<Dim>(Impact::NarrowTo(movingShare, s0, s1).to(device), s0, cells, reading.index, at) >= 0.5;
         reading.counted = reading.counted.defined() ? reading.counted.logical_and(holds) : holds;
@@ -3772,7 +4154,8 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
     // The smoothed residual past a refresh's reference of the cells of `window` whose control cells are `control`:
     // the field the moving maps are read at; undefined without FeatureMapUpdateInterval.
     auto residualOf = [&](const Impact::CellBox & window, const torch::Tensor & control) {
-      return refreshes ? smoothControl(control - Impact::NarrowTo(thetaRef, window.cell0, window.cell1).to(device))
+      const Impact::CellBox read = nodesOf(window);
+      return refreshes ? smoothControl(control - Impact::NarrowTo(thetaRef, read.cell0, read.cell1).to(device))
                        : torch::Tensor();
     };
     // The loss of `part`, back-propagated to the control cells `control` of `window` it reads; its value. `raw`, when
@@ -3850,8 +4233,10 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
             {
               const size_t          u = every ? i : order[i];
               const Impact::CellBox window = around(units[u]);
-              const int64_t         count = countOf(
-                units[u], smoothControl(Impact::NarrowTo(theta, window.cell0, window.cell1).to(device)), window.cell0);
+              const int64_t         count =
+                countOf(units[u],
+                        smoothControl(Impact::NarrowTo(theta, nodesOf(window).cell0, nodesOf(window).cell1).to(device)),
+                        window.cell0);
               countedCells[set] += static_cast<double>(count - survivors[set][u]);
               survivors[set][u] = count;
             }
@@ -3874,7 +4259,10 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
               for (const Impact::CellBox & unit : units)
               {
                 const Impact::CellBox window = around(unit);
-                partValue(unit, window, Impact::NarrowTo(theta, window.cell0, window.cell1).to(device), nullptr);
+                partValue(unit,
+                          window,
+                          Impact::NarrowTo(theta, nodesOf(window).cell0, nodesOf(window).cell1).to(device),
+                          nullptr);
               }
               gatheringPca = false;
             }
@@ -3896,10 +4284,11 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
               swept ? sweptBasis[sweptAxis] : pcaBasis,
               [&](const Impact::CellBox & box, const RegionType & span) {
                 const Impact::CellBox window = around(box);
-                return warpedOn(readMovingImage,
-                                span,
-                                smoothControl(Impact::NarrowTo(theta, window.cell0, window.cell1).to(device)),
-                                window.cell0);
+                return warpedOn(
+                  readMovingImage,
+                  span,
+                  smoothControl(Impact::NarrowTo(theta, nodesOf(window).cell0, nodesOf(window).cell1).to(device)),
+                  window.cell0);
               },
               swept ? static_cast<int>(sweptAxis) : -1);
           }
@@ -3915,7 +4304,10 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
               for (const Impact::CellBox & unit : units)
               {
                 const Impact::CellBox window = around(unit);
-                partValue(unit, window, Impact::NarrowTo(theta, window.cell0, window.cell1).to(device), nullptr);
+                partValue(unit,
+                          window,
+                          Impact::NarrowTo(theta, nodesOf(window).cell0, nodesOf(window).cell1).to(device),
+                          nullptr);
               }
               gathering = false;
             }
@@ -3940,7 +4332,8 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
             for (const Impact::CellBox & unit : units)
             {
               const Impact::CellBox window = around(unit);
-              partValue(unit, window, Impact::NarrowTo(theta, window.cell0, window.cell1).to(device), &raw);
+              partValue(
+                unit, window, Impact::NarrowTo(theta, nodesOf(window).cell0, nodesOf(window).cell1).to(device), &raw);
             }
             for (size_t l = 0; l < losses.size(); ++l)
             {
@@ -3956,8 +4349,9 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
             const Impact::CellBox & unit = units[order[i]];
             const Impact::CellBox   part = drawsBoxes ? around(unit) : unit;
             const Impact::CellBox   window = around(part);
-            const Impact::CellBox & kept = drawsBoxes ? unit : window;
-            const torch::Tensor     control = Impact::NarrowTo(theta, window.cell0, window.cell1)
+            const Impact::CellBox   read = nodesOf(window);
+            const Impact::CellBox   kept = drawsBoxes ? ownNodesOf(unit) : read;
+            const torch::Tensor     control = Impact::NarrowTo(theta, read.cell0, read.cell1)
                                             .to(device, torch::kFloat32, /*non_blocking=*/false, /*copy=*/true)
                                             .requires_grad_(true);
             lossValue += partValue(part, window, control, nullptr);
@@ -3965,7 +4359,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
             if (control.grad().defined())
             {
               Impact::NarrowTo(gradient, kept.cell0, kept.cell1)
-                .add_(Impact::CropTo(control.grad(), window, kept).to(gradient.device()));
+                .add_(Impact::CropTo(control.grad(), read, kept).to(gradient.device()));
             }
           }
           stepped = true;
@@ -3991,8 +4385,9 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
       {
         const Impact::CellBox & unit = units[order[i]];
         adam.steps = ++stepsOf[order[i]];
-        adam.StepCells(theta, gradient, unit.cell0, unit.cell1, device);
-        Impact::NarrowTo(gradient, unit.cell0, unit.cell1).zero_();
+        const Impact::CellBox own = ownNodesOf(unit);
+        adam.StepCells(theta, gradient, own.cell0, own.cell1, device);
+        Impact::NarrowTo(gradient, own.cell0, own.cell1).zero_();
       }
       // The loss over the parts, scaled from the cells they hold to the grid: the dense loss when they tile it. A
       // global distance's value is the whole grid's.
@@ -4016,21 +4411,43 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
       cells,
       m_FixedImage.GetPointer(),
       m_ResidentFeatures ? nullptr : Impact::MapCellGridPixels<Dim>(cells, scratch).GetPointer());
-    const std::vector<int64_t> smoothingReach(Dim, static_cast<int64_t>(m_ControlGridSmoothingIterations));
+    const std::vector<int64_t> smoothingReach(Dim, m_BSplineGrid ? 0 : controlReach);
     for (const Impact::CellBox & box : boxes)
     {
       const Impact::CellBox window = Impact::CellsAround(box, smoothingReach, cells);
-      Impact::WriteCellsToCellGrid<Dim>(
-        Impact::CropTo(smoothControl(Impact::NarrowTo(theta, window.cell0, window.cell1).to(device)), window, box),
-        box.cell0,
-        cells,
-        m_FixedImage.GetPointer(),
-        m_ControlGrid.GetPointer());
+      const Impact::CellBox read = nodesOf(window);
+      const torch::Tensor   field = smoothControl(Impact::NarrowTo(theta, read.cell0, read.cell1).to(device));
+      Impact::WriteCellsToCellGrid<Dim>(Impact::CropTo(cellsOf(field, window.cell0), window, box),
+                                        box.cell0,
+                                        cells,
+                                        m_FixedImage.GetPointer(),
+                                        m_ControlGrid.GetPointer());
     }
   }
   m_ControlGridTransform = DisplacementFieldTransformType::New();
   m_ControlGridTransform->SetDisplacementField(m_ControlGrid);
-  m_DisplacementFieldTransform = m_ControlGridTransform;
+  // The dense output is the B-spline's map, which the cells' grid interpolates only approximately.
+  m_DisplacementFieldTransform = m_BSplineGrid ? nullptr : m_ControlGridTransform;
+  if (m_BSplineGrid)
+  {
+    // The nodes in millimetres, in an image of their own held like the control grid's, a slab of nodes at a time: the
+    // dense output is the B-spline evaluated on it, and GetBSplineTransform lays ITK's transform over it when asked.
+    torch::NoGradGuard noGrad;
+    m_BSplineNodes = Impact::AllocateCellGrid<Dim>(
+      counts,
+      m_FixedImage.GetPointer(),
+      m_ResidentFeatures ? nullptr : Impact::MapCellGridPixels<Dim>(counts, scratch).GetPointer());
+    constexpr int64_t slab = 8;
+    for (int64_t z0 = 0; z0 < counts[0]; z0 += slab)
+    {
+      std::vector<int64_t> c0(Dim, 0), c1 = counts;
+      c0[0] = z0;
+      c1[0] = std::min(z0 + slab, counts[0]);
+      Impact::WriteCellsToCellGrid<Dim>(
+        Impact::NarrowTo(theta, c0, c1).to(torch::kCPU), c0, counts, m_FixedImage.GetPointer(), m_BSplineNodes);
+    }
+    m_BSplineCell = lattice.cell;
+  }
   m_WarpedMovingImage = nullptr;
 }
 
@@ -4043,6 +4460,7 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::PrintSelf(std::ostream & os, 
   os << indent << "NumberOfIterations: " << m_NumberOfIterations << std::endl;
   os << indent << "LearningRate: " << m_LearningRate << std::endl;
   os << indent << "RegularizationWeight: " << m_RegularizationWeight << std::endl;
+  os << indent << "BSplineGrid: " << (m_BSplineGrid ? "on" : "off") << std::endl;
   os << indent << "NormalizeLosses: " << (m_NormalizeLosses ? "on" : "off") << std::endl;
   os << indent << "FixedModelsConfiguration count: " << m_FixedModelsConfiguration.size() << std::endl;
   os << indent << "RegionSize: " << m_RegionSize << std::endl;
