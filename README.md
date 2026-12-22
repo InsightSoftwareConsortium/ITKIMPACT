@@ -164,7 +164,10 @@ moving image ┼─▶ itk::ImpactCoarseRegistration ─▶ initial displacement
   the moving image/features with `grid_sample`, and minimizes a similarity loss (intensity MSE
   or IMPACT feature loss) plus a diffusion regularizer with `torch::optim::Adam` — all on
   device, no per-iteration CPU↔GPU round trip. Optional low-resolution control grid
-  (`GridShrinkFactor`) and PCA channel reduction.
+  (`GridShrinkFactor`) and PCA channel reduction. `BSplineGridOn()` makes the field a cubic
+  B-spline, elastix's transform: the coefficients of an `itk::BSplineTransform` that
+  `BSplineTransformInitializer` lays over the fixed image with a cell per control cell, which
+  `GetBSplineTransform()` returns, whole or by regions.
 - **By regions (out of core).** With `SetRegionSize(n)` the fine stage never reads an image whole:
   it reads boxes of `n` voxels through the images' own pipelines (an `itk::ImageFileReader` with
   `UseStreamingOn()`, or an image in memory, same code) and holds the control grid alone on the

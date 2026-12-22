@@ -225,11 +225,11 @@ struct Distances
 };
 template <typename TRun>
 Distances
-CompareRoutes(FineType * whole, TRun && run, bool drawn = true)
+CompareRoutes(FineType * whole, TRun && run, bool drawn = true, unsigned int boxes = 18)
 {
   Distances distances;
   for (const auto & [mapped, regionsPerIteration] :
-       { std::make_pair(false, 0u), std::make_pair(true, 0u), std::make_pair(false, 18u) })
+       { std::make_pair(false, 0u), std::make_pair(true, 0u), std::make_pair(false, boxes) })
   {
     if (regionsPerIteration > 0 && !drawn)
     {
@@ -1869,6 +1869,97 @@ itkImpactFineRegistrationRegionTest(int argc, char * argv[])
                     (argc >= 5 && ThinFixedMask(fixed, moving, start, argv[3], argv[4], scratch) != EXIT_SUCCESS)))
   {
     return EXIT_FAILURE;
+  }
+
+  // 23. BSplineGrid: the field a B-spline over the cells, whose nodes a window of cells reads three more of along every
+  // axis. By regions, on the resident maps, by bricks of one box from mapped files and with every box drawn at every
+  // iteration, the whole-image run's field and losses, on the intensities and with the 3x3x3 convolution in Static mode
+  // and in the Jacobian mode, dense, swept 2D and sampled, and with cells of 3 voxels, which do not tile the image (a
+  // cell then wider than the voxels it pools, whose centre reads the node before its own); and the dense output by
+  // regions is its BSplineTransform's map.
+  {
+    struct Variant
+    {
+      const char * label;
+      const char * model;
+      unsigned int dimension;
+      bool         jacobian;
+      double       sampling;
+      unsigned int shrink = 2;
+    };
+    std::vector<Variant> variants{ Variant{ "the intensities", nullptr, 3, false, 1.0 },
+                                   Variant{ "the intensities, cells of 3 voxels", nullptr, 3, false, 1.0, 3 } };
+    if (argc >= 5)
+    {
+      variants.push_back(Variant{ "a 3x3x3 convolution", argv[3], 3, false, 1.0 });
+      variants.push_back(Variant{ "the Jacobian mode, dense", argv[3], 3, true, 1.0 });
+      variants.push_back(Variant{ "the Jacobian mode, swept 2D", argv[4], 2, true, 1.0 });
+      variants.push_back(Variant{ "the Jacobian mode, sampled", argv[3], 3, true, 0.2 });
+    }
+    for (const Variant & variant : variants)
+    {
+      auto run = [&](bool byRegions, bool mapped, unsigned int regionsPerIteration, unsigned int iterations = 6) {
+        auto fine = FineType::New();
+        fine->SetFixedImage(fixed);
+        fine->SetMovingImage(moving);
+        fine->SetInitialDisplacementField(start);
+        if (variant.model != nullptr)
+        {
+          AddModel(fine, variant.model, variant.dimension, { "L2", "L2" }, variant.sampling < 1.0 ? 3 : 0);
+        }
+        if (variant.jacobian)
+        {
+          fine->SetMode("Jacobian");
+        }
+        fine->SetSamplingPercentage(variant.sampling);
+        Configure(fine, iterations);
+        fine->SetGridShrinkFactor(variant.shrink);
+        fine->SetControlGridSmoothingIterations(0);
+        fine->BSplineGridOn();
+        if (byRegions)
+        {
+          ByRegions(fine, variant.model != nullptr ? 1 : 0, regionsPerIteration, mapped, scratch);
+        }
+        fine->Update();
+        return fine;
+      };
+      // Every box drawn at every iteration: boxes of 16 voxels over the cells of the 48 x 40 x 32 image.
+      const auto   perBox = static_cast<unsigned int>(std::lround(16.0 / variant.shrink));
+      unsigned int boxes = 1;
+      for (const unsigned int extent : { 48u, 40u, 32u })
+      {
+        boxes *= (extent / variant.shrink + perBox - 1) / perBox;
+      }
+      const auto      whole = run(false, false, 0);
+      const Distances distances = CompareRoutes(whole, run, variant.dimension == 3 && variant.sampling == 1.0, boxes);
+      // How far the iterations move the B-spline from where it starts, the initial field at its nodes.
+      const double moved =
+        MaxDifference(whole->GetOutput(), run(false, false, 0, 0)->GetOutput(), fixed->GetLargestPossibleRegion());
+      const auto                                        regions = run(true, false, 0);
+      double                                            gap = 0.0;
+      itk::ImageRegionConstIteratorWithIndex<FieldType> it(regions->GetOutput(), fixed->GetLargestPossibleRegion());
+      for (it.GoToBegin(); !it.IsAtEnd(); ++it)
+      {
+        ImageType::PointType point;
+        fixed->TransformIndexToPhysicalPoint(it.GetIndex(), point);
+        const auto mapped = regions->GetBSplineTransform()->TransformPoint(point);
+        for (unsigned int c = 0; c < 3; ++c)
+        {
+          const double difference = std::abs(mapped[c] - point[c] - it.Get()[c]);
+          gap = std::isfinite(difference) ? std::max(gap, difference) : std::numeric_limits<double>::infinity();
+        }
+      }
+      std::cout << "BSplineGrid, " << variant.label
+                << ", by regions against whole: max |difference| = " << distances.field << " mm, losses within "
+                << distances.loss << " of theirs, for a field moved by " << moved
+                << " mm; the output off its BSplineTransform by " << gap << " mm" << std::endl;
+      if (!(distances.field < 1e-5) || !(distances.loss < 1e-5) || !(moved > 1e-4) || !(gap < 1e-5))
+      {
+        std::cerr << "With BSplineGrid, " << variant.label << ", the runs by regions differ from the whole-image run."
+                  << std::endl;
+        return EXIT_FAILURE;
+      }
+    }
   }
 
   // Every run from mapped files is gone, and its control grid with it: so are the files.
