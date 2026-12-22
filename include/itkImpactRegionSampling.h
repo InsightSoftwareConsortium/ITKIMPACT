@@ -45,6 +45,7 @@
 #include <random>
 #include <string>
 #include <system_error>
+#include <utility>
 #include <vector>
 #if !defined(_WIN32)
 #  include <unistd.h>
@@ -315,61 +316,105 @@ ImageLattice(size_t dim)
   return { std::vector<int64_t>(dim, 1), std::vector<bool>(dim, false) };
 }
 
-/** The two probes a layer's lattice is told from, of `LatticeProbe` and of `SecondLatticeProbe` voxels along every
- * axis, one more than a power of two each. A layer whose samples fit a power of two up to 64 lies on it, as the first
- * probe alone told; the two tell every other stride up to 9 (each way its last sample may go) from any other. */
+/** The two probes a layer's lattice is told from: the first of `LatticeProbe` voxels along every axis, the second of
+ * `SecondLatticeProbe` along the axis it tells and `LatticeProbe` along the others, one more than a power of two each.
+ * A layer whose samples fit a power of two up to 64 lies on it, as the first probe alone told; the two tell every other
+ * stride up to 9 (each way its last sample may go) from any other. The second runs along each axis in turn, about twice
+ * the first's voxels, and only for a model one of whose layers fits more than one lattice on the first (strides 1, 2,
+ * 3 and 4, and 6 with a partial last sample, fit one): a layer that fits none fits none on both. */
 // ponytail: a stride of 10 or more that is no power of two may fit none or several and be refused, or fit a power of
-// two and be taken on it; a probe of another size tells more of them.
+// two and be taken on it; a probe of another size tells more of them. A layer the first probe places alone is not
+// checked on the second.
 constexpr int64_t LatticeProbe = 65;
 constexpr int64_t SecondLatticeProbe = 129;
 
-/** A probe of `voxels` voxels along every axis of a `Dim`-dimensional image: {1, 1, voxels...} zeros on `device`. */
+/** A probe of a `Dim`-dimensional image, {1, 1, spatial...} zeros on `device`: `LatticeProbe` voxels along every
+ * spatial axis, but `SecondLatticeProbe` along tensor spatial axis `axis` unless it is negative. */
 template <unsigned int Dim>
 torch::Tensor
-LatticeProbeImage(int64_t voxels, const torch::Device & device)
+LatticeProbeImage(const torch::Device & device, int axis = -1)
 {
-  std::vector<int64_t> shape(Dim + 2, voxels);
+  std::vector<int64_t> shape(Dim + 2, LatticeProbe);
   shape[0] = shape[1] = 1;
+  if (axis >= 0)
+  {
+    shape[2 + static_cast<size_t>(axis)] = SecondLatticeProbe;
+  }
   return torch::zeros(shape, torch::TensorOptions().dtype(torch::kFloat32).device(device));
 }
 
-/** The stride of the lattice on which an axis has `samples` samples for the first probe and `second` for the second,
- * and whether its last is `partial`: a power of two when one fits, else the one stride that fits; 0 for none, or for
- * more than one. */
-inline int64_t
-ProbeStride(int64_t samples, int64_t second, bool & partial)
+/** The lattices (stride, whether the last sample is partial) of strides below `LatticeProbe` on which an axis has
+ * `samples` samples for the first probe and, unless it is negative, `second` for the second, by increasing stride. */
+inline std::vector<std::pair<int64_t, bool>>
+ProbeFits(int64_t samples, int64_t second)
 {
-  int64_t found = 0, fits = 0;
-  bool    foundPartial = false;
+  std::vector<std::pair<int64_t, bool>> fits;
   for (int64_t stride = 1; stride < LatticeProbe; ++stride)
   {
     for (const bool last : { false, true })
     {
       const LayerLattice lattice{ { stride }, { last } };
-      if ((last && stride == 1) || lattice.Samples(0, LatticeProbe) != samples ||
-          lattice.Samples(0, SecondLatticeProbe) != second)
+      if (!(last && stride == 1) && lattice.Samples(0, LatticeProbe) == samples &&
+          (second < 0 || lattice.Samples(0, SecondLatticeProbe) == second))
       {
-        continue;
+        fits.emplace_back(stride, last);
       }
-      if ((stride & (stride - 1)) == 0)
-      {
-        partial = last;
-        return stride;
-      }
-      found = stride;
-      foundPartial = last;
-      ++fits;
     }
   }
-  partial = foundPartial;
-  return fits == 1 ? found : 0;
+  return fits;
 }
 
-/** The lattices of the `layers` a model gave for the first probe, `second` being those it gave for the second. */
-template <unsigned int Dim>
-std::vector<LayerLattice>
-LayerLattices(const std::vector<torch::Tensor> & layers, const std::vector<torch::Tensor> & second, const char * who)
+/** The stride of the lattice on which an axis has `samples` samples for the first probe and `second` for the second
+ * (negative: not run), and whether its last is `partial`: a power of two when one fits, else the one stride that fits;
+ * 0 for none, or for more than one. */
+inline int64_t
+ProbeStride(int64_t samples, int64_t second, bool & partial)
 {
+  const std::vector<std::pair<int64_t, bool>> fits = ProbeFits(samples, second);
+  for (const auto & [stride, last] : fits)
+  {
+    if ((stride & (stride - 1)) == 0)
+    {
+      partial = last;
+      return stride;
+    }
+  }
+  partial = fits.size() == 1 && fits[0].second;
+  return fits.size() == 1 ? fits[0].first : 0;
+}
+
+/** Whether one of the `layers` the first probe gave fits more than one lattice along an axis: the second tells. */
+template <unsigned int Dim>
+bool
+SecondProbeTells(const std::vector<torch::Tensor> & layers)
+{
+  return std::any_of(layers.begin(), layers.end(), [](const torch::Tensor & layer) {
+    for (unsigned int d = 0; d < Dim; ++d)
+    {
+      if (ProbeFits(layer.size(2 + static_cast<int64_t>(d)), -1).size() > 1)
+      {
+        return true;
+      }
+    }
+    return false;
+  });
+}
+
+/** The lattices of the `layers` a model gave for the first probe, `secondOf(d)` giving those it gives for the second
+ * along tensor spatial axis d, run only when it tells them apart. */
+template <unsigned int Dim, typename TSecondOf>
+std::vector<LayerLattice>
+LayerLattices(const std::vector<torch::Tensor> & layers, TSecondOf && secondOf, const char * who)
+{
+  // The layers' samples on the second probe along the axis it tells, [axis][layer]; none when it is not run.
+  std::vector<std::vector<int64_t>> second(SecondProbeTells<Dim>(layers) ? Dim : 0);
+  for (unsigned int d = 0; d < second.size(); ++d)
+  {
+    for (const torch::Tensor & layer : secondOf(static_cast<int>(d)))
+    {
+      second[d].push_back(layer.size(2 + static_cast<int64_t>(d)));
+    }
+  }
   std::vector<LayerLattice> lattices;
   for (size_t l = 0; l < layers.size(); ++l)
   {
@@ -378,15 +423,18 @@ LayerLattices(const std::vector<torch::Tensor> & layers, const std::vector<torch
     {
       bool          partial = false;
       const int64_t axis = 2 + static_cast<int64_t>(d);
-      lattice.stride[d] = ProbeStride(layers[l].size(axis), second[l].size(axis), partial);
+      lattice.stride[d] = ProbeStride(layers[l].size(axis), second.empty() ? -1 : second[d][l], partial);
       lattice.partial[d] = partial;
       if (lattice.stride[d] == 0)
       {
-        itkGenericExceptionMacro(
-          << who << ": a feature layer of " << layers[l].sizes() << " and " << second[l].sizes() << " for images of "
-          << LatticeProbe << " and " << SecondLatticeProbe
-          << " voxels a side lies on no lattice of the image's voxels that they tell (a sample every so many "
-             "voxels), which RegionSize needs to compute it by regions.");
+        const std::string onSecond = second.empty() ? std::string()
+                                                    : ", and of " + std::to_string(second[d][l]) +
+                                                        " samples along axis " + std::to_string(d) + " for " +
+                                                        std::to_string(SecondLatticeProbe) + " voxels along it,";
+        itkGenericExceptionMacro(<< who << ": a feature layer of " << layers[l].sizes() << " for an image of "
+                                 << LatticeProbe << " voxels a side" << onSecond
+                                 << " lies on no lattice of the image's voxels that the probes tell (a sample every "
+                                    "so many voxels), which RegionSize needs to compute it by regions.");
       }
     }
     lattices.push_back(lattice);
@@ -417,12 +465,15 @@ ProbeRegionLattices(const std::vector<int64_t> & halo,
                     TLayersOf &&                 layersOf,
                     const char *                 who)
 {
-  const torch::Tensor probe = LatticeProbeImage<Dim>(LatticeProbe, device);
-  const torch::Tensor second = LatticeProbeImage<Dim>(SecondLatticeProbe, device);
-  RegionLattices      lattices;
-  lattices.fixed = LayerLattices<Dim>(layersOf(probe, false), layersOf(second, false), who);
-  lattices.moving =
-    ownMovingModels ? LayerLattices<Dim>(layersOf(probe, true), layersOf(second, true), who) : lattices.fixed;
+  auto latticesOf = [&](bool moving) {
+    return LayerLattices<Dim>(
+      layersOf(LatticeProbeImage<Dim>(device), moving),
+      [&](int axis) { return layersOf(LatticeProbeImage<Dim>(device, axis), moving); },
+      who);
+  };
+  RegionLattices lattices;
+  lattices.fixed = latticesOf(false);
+  lattices.moving = ownMovingModels ? latticesOf(true) : lattices.fixed;
   int64_t coarsest = 1;
   for (const auto * side : { &lattices.fixed, &lattices.moving })
   {
@@ -1280,17 +1331,19 @@ GatherNorms(const std::vector<ImpactModelConfiguration> & configs,
       // The stride of the normalisation's input along each axis, from the probes, as a layer's lattice: the sizes of
       // a short box's input and of its own do not tell it. On no lattice (a valid convolution trims it), the first
       // probe's ratio, as a box's was taken.
-      auto probed = [&](int64_t voxels) {
+      auto probed = [&](int axis) {
         return NormInput(
-          configs[c], ModelInput<Dim>(configs[c], LatticeProbeImage<Dim>(voxels, device)), metadata, norms[c]);
+          configs[c], ModelInput<Dim>(configs[c], LatticeProbeImage<Dim>(device, axis)), metadata, norms[c]);
       };
-      const torch::Tensor  onFirst = probed(LatticeProbe), onSecond = probed(SecondLatticeProbe);
+      const torch::Tensor  onFirst = probed(-1);
+      const bool           tells = SecondProbeTells<Dim>({ onFirst });
       std::vector<int64_t> strides(Dim);
       for (unsigned int d = 0; d < Dim; ++d)
       {
         bool          partial = false;
-        const int64_t samples = onFirst.size(2 + static_cast<int64_t>(d));
-        strides[d] = ProbeStride(samples, onSecond.size(2 + static_cast<int64_t>(d)), partial);
+        const int64_t axis = 2 + static_cast<int64_t>(d);
+        const int64_t samples = onFirst.size(axis);
+        strides[d] = ProbeStride(samples, tells ? probed(static_cast<int>(d)).size(axis) : -1, partial);
         if (strides[d] == 0)
         {
           strides[d] = int64_t{ 1 } << std::max<int64_t>(
