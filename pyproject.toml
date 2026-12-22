@@ -22,12 +22,12 @@
 # provision it in its build environment, which is the only thing that works under build
 # isolation -- there, the module cannot install it itself, since the isolated environment
 # has no pip to call. Keep the version in lock-step with the runtime dependency below.
-requires = ["scikit-build-core", "torch == 2.12.*"]
+requires = ["scikit-build-core", "torch == 2.14.*"]
 build-backend = "scikit_build_core.build"
 
 [project]
 name = "itk-impact"
-version = "0.2.2"
+version = "0.2.3"
 description = "A semantic similarity metric for multimodal image registration using features from pretrained TorchScript models."
 readme = "README.md"
 license = {file = "LICENSE"}
@@ -69,7 +69,7 @@ dependencies = [
     # torch (the user picks the CUDA build from the PyTorch index for GPU). The C++ ABI is
     # version-coupled, so this MUST match the torch the wheel was built against — keep it in
     # lock-step with [tool.cibuildwheel].before-build below.
-    "torch == 2.12.*",
+    "torch == 2.14.*",
 ]
 
 [project.urls]
@@ -158,13 +158,13 @@ build-dir = "build/{wheel_tag}"
 # workflow (env wins over pyproject).
 # ---------------------------------------------------------------------------
 [tool.cibuildwheel]
-before-build = "pip install torch==2.12.1"
+before-build = "pip install torch==2.14.1"
 
 [tool.cibuildwheel.linux]
 # Build against the CPU torch (its libtorch/libtorch_cpu/libc10 are also present in the CUDA
 # torch), so the single excluded-libs wheel runs on both — GPU kicks in whenever the installed
 # torch is a CUDA build. Avoids pulling the huge default CUDA torch into the build container.
-before-build = "pip install torch==2.12.1 --index-url https://download.pytorch.org/whl/cpu"
+before-build = "pip install torch==2.14.1 --index-url https://download.pytorch.org/whl/cpu"
 repair-wheel-command = "auditwheel repair -w {dest_dir} {wheel} --exclude libtorch.so --exclude libtorch_cpu.so --exclude libtorch_cuda.so --exclude libtorch_global_deps.so --exclude libtorch_python.so --exclude libc10.so --exclude libc10_cuda.so --exclude libgomp.so.1"
 
 [tool.cibuildwheel.macos]

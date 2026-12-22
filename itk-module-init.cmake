@@ -69,7 +69,7 @@ if(NOT Torch_DIR AND NOT DEFINED Torch_ROOT)
         endif()
         # --target leaves the interpreter's site-packages alone, so PEP 668 does not refuse it.
         execute_process(
-          COMMAND "${IMPACT_Python_EXECUTABLE}" -m pip install --target "${IMPACT_Torch_site}" "torch==2.12.*"
+          COMMAND "${IMPACT_Python_EXECUTABLE}" -m pip install --target "${IMPACT_Torch_site}" "torch==2.14.*"
                   --index-url https://download.pytorch.org/whl/cpu)
       endif()
       execute_process(
@@ -89,7 +89,7 @@ if(NOT Torch_DIR AND NOT DEFINED Torch_ROOT)
       message(WARNING
         "IMPACT: no usable torch for '${IMPACT_Python_EXECUTABLE}', and it could not be "
         "installed automatically. LibTorch ships inside the torch Python package, so either\n"
-        "  * install it first:  ${IMPACT_Python_EXECUTABLE} -m pip install 'torch==2.12.*'\n"
+        "  * install it first:  ${IMPACT_Python_EXECUTABLE} -m pip install 'torch==2.14.*'\n"
         "    (add --index-url https://download.pytorch.org/whl/cpu for the smaller CPU build)\n"
         "  * or point CMake at an existing one:  -DTorch_DIR=<prefix>/share/cmake/Torch\n"
         "Under `pip install`, the build runs in an isolated environment with no pip of its "

@@ -19,6 +19,11 @@
 cmake_minimum_required(VERSION 3.22.1...3.29.0 FATAL_ERROR)
 project(Impact)
 
+# LibTorch's headers require C++20 since torch 2.14; ITK sets C++17 only when no standard is set.
+if(NOT CMAKE_CXX_STANDARD OR CMAKE_CXX_STANDARD LESS 20)
+  set(CMAKE_CXX_STANDARD 20)
+endif()
+
 # LibTorch's headers emit MSVC-only C4267 (size_t -> int narrowing, e.g. in
 # torch/csrc/dynamo/compiled_autograd.h) when its templates are instantiated in our
 # translation units. The ITK dashboard treats any build warning as a failure, so silence

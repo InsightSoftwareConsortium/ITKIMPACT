@@ -16,6 +16,12 @@
 #
 #==========================================================================
 
+# CastXML's Clang does not know GCC's __float80, which libstdc++'s C++20 <compare> names
+# when __SIZEOF_FLOAT80__ is defined: the wrapping's parse goes without that macro.
+if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
+  string(APPEND CMAKE_CXX_FLAGS " -U__SIZEOF_FLOAT80__")
+endif()
+
 itk_wrap_module(Impact)
 # Wrap itkImpactModelConfiguration first: it declares the %template for
 # std::vector<itk::ImpactModelConfiguration> (the type the metric/registration setters take).
