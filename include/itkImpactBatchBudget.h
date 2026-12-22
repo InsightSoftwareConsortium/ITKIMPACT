@@ -28,21 +28,17 @@
 #include "ImpactLoss.h"
 
 #include <itkMacro.h>
+// PyTorch's accelerator API reads the device through the allocator of the torch loaded at run time, so a build
+// against CPU-only LibTorch (the wheel) reads a CUDA device as a CUDA build does.
+#include <ATen/DeviceAccelerator.h>
+#include <c10/core/DeviceGuard.h>
 #include <torch/torch.h>
-
-#if __has_include(<c10/cuda/CUDACachingAllocator.h>) && __has_include(<cuda_runtime_api.h>)
-#  include <c10/cuda/CUDACachingAllocator.h>
-#  include <c10/cuda/CUDAGuard.h>
-#  include <cuda_runtime_api.h>
-#  define ITK_IMPACT_HAS_CUDA_MEMORY_STATS 1
-#else
-#  define ITK_IMPACT_HAS_CUDA_MEMORY_STATS 0
-#endif
 
 #include <algorithm>
 #include <array>
 #include <atomic>
 #include <cctype>
+#include <limits>
 #include <mutex>
 #include <string>
 #include <vector>
@@ -75,71 +71,71 @@ IsDeviceOutOfMemory(const std::exception & error)
   return what.find("out of memory") != std::string::npos || what.find("alloc_failed") != std::string::npos;
 }
 
-#if ITK_IMPACT_HAS_CUDA_MEMORY_STATS
+/** The index of a CUDA `device`; when it names none, the current device's, where PyTorch places a tensor sent to it. */
+inline c10::DeviceIndex
+DeviceIndexOf(const torch::Device & device)
+{
+  return device.has_index() ? device.index() : at::accelerator::getDeviceIndex();
+}
+
+/** The bytes the caching allocator of CUDA device `index` holds allocated, now and at its peak. */
+inline c10::CachingAllocator::Stat
+AllocatedBytes(c10::DeviceIndex index)
+{
+  return at::accelerator::getDeviceStats(index)
+    .allocated_bytes[static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE)];
+}
+
 /** The most bytes allocated on each CUDA device before PeakDeviceBytes last reset the allocator's peak there. */
-inline std::array<std::atomic<int64_t>, C10_COMPILE_TIME_MAX_GPUS> &
+inline std::array<std::atomic<int64_t>, std::numeric_limits<c10::DeviceIndex>::max() + 1> &
 PeaksBeforeReset()
 {
-  static std::array<std::atomic<int64_t>, C10_COMPILE_TIME_MAX_GPUS> peaks{};
+  static std::array<std::atomic<int64_t>, std::numeric_limits<c10::DeviceIndex>::max() + 1> peaks{};
   return peaks;
 }
-#endif
 
 /** The most bytes allocated on `device` since ResetDevicePeak, whatever PeakDeviceBytes resets in between to measure a
- * run of its own; 0 but on a CUDA device of a build with the allocator's statistics. */
+ * run of its own; 0 but on a CUDA device. */
 inline int64_t
 DevicePeak(const torch::Device & device)
 {
-#if ITK_IMPACT_HAS_CUDA_MEMORY_STATS
-  if (device.is_cuda())
+  if (!device.is_cuda())
   {
-    const c10::DeviceIndex index = device.has_index() ? device.index() : c10::DeviceIndex{ 0 };
-    const auto             aggregate = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
-    return std::max(PeaksBeforeReset()[index].load(),
-                    c10::cuda::CUDACachingAllocator::getDeviceStats(index).allocated_bytes[aggregate].peak);
+    return 0;
   }
-#endif
-  (void)device;
-  return 0;
+  const c10::DeviceIndex index = DeviceIndexOf(device);
+  return std::max(PeaksBeforeReset()[index].load(), AllocatedBytes(index).peak);
 }
 
 inline void
 ResetDevicePeak(const torch::Device & device)
 {
-#if ITK_IMPACT_HAS_CUDA_MEMORY_STATS
   if (device.is_cuda())
   {
-    const c10::DeviceIndex index = device.has_index() ? device.index() : c10::DeviceIndex{ 0 };
-    c10::cuda::CUDACachingAllocator::resetPeakStats(index);
+    const c10::DeviceIndex index = DeviceIndexOf(device);
+    at::accelerator::resetPeakStats(index);
     PeaksBeforeReset()[index] = 0;
   }
-#endif
-  (void)device;
 }
 
 /** The device bytes `run` allocates at its peak beyond those held when it starts, on a CUDA device; 0 without running
- * it on another device, or in a build without the allocator's statistics. The allocator's peak it resets is kept for
- * DevicePeak. */
+ * it on another device. The allocator's peak it resets is kept for DevicePeak. */
 template <typename TRun>
 inline int64_t
 PeakDeviceBytes(const torch::Device & device, TRun && run)
 {
-#if ITK_IMPACT_HAS_CUDA_MEMORY_STATS
-  if (device.is_cuda())
+  if (!device.is_cuda())
   {
-    const c10::DeviceIndex index = device.has_index() ? device.index() : c10::DeviceIndex{ 0 };
-    c10::cuda::CUDAGuard   guard(index);
-    const auto             aggregate = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
-    PeaksBeforeReset()[index] = DevicePeak(device);
-    c10::cuda::CUDACachingAllocator::resetPeakStats(index);
-    const int64_t held = c10::cuda::CUDACachingAllocator::getDeviceStats(index).allocated_bytes[aggregate].current;
-    run();
-    return c10::cuda::CUDACachingAllocator::getDeviceStats(index).allocated_bytes[aggregate].peak - held;
+    (void)run;
+    return 0;
   }
-#endif
-  (void)device;
-  (void)run;
-  return 0;
+  const c10::DeviceIndex index = DeviceIndexOf(device);
+  const c10::DeviceGuard guard(c10::Device(device.type(), index));
+  PeaksBeforeReset()[index] = DevicePeak(device);
+  at::accelerator::resetPeakStats(index);
+  const int64_t held = AllocatedBytes(index).current;
+  run();
+  return AllocatedBytes(index).peak - held;
 }
 
 /** The batch that fits in `usable` bytes, starting from the linear `estimate`: the batch is run once at that size
@@ -179,7 +175,7 @@ FitBatchToDevice(int64_t estimate, double usable, TPeakOf && peakOf)
 }
 
 /** Patches of `configuration` that fit on `device`, forward and backward, up to `largest` if it is
- * positive; 0 if not measurable (CPU, CPU-only LibTorch, or no strictly positive patch size). The
+ * positive; 0 if not measurable (CPU, or no strictly positive patch size). The
  * trial batch never exceeds `largest`: on a shared GPU, a probe sized to the whole free memory
  * took it from the other processes for a batch that would never be run. Moves the model to the
  * device. */
@@ -189,7 +185,6 @@ MeasureBatchBudget(const ImpactModelConfiguration & configuration,
                    double                           safety = 0.8,
                    int64_t                          largest = 0)
 {
-#if ITK_IMPACT_HAS_CUDA_MEMORY_STATS
   const std::vector<int64_t> & patchSize = configuration.GetPatchSize();
   if (!device.is_cuda() || patchSize.empty() ||
       std::any_of(patchSize.begin(), patchSize.end(), [](int64_t extent) { return extent <= 0; }))
@@ -198,8 +193,8 @@ MeasureBatchBudget(const ImpactModelConfiguration & configuration,
   }
   std::lock_guard<std::mutex> lock(DeviceForwardMutex());
   ModelTo(configuration, device);
-  const c10::DeviceIndex index = device.has_index() ? device.index() : c10::DeviceIndex{ 0 };
-  c10::cuda::CUDAGuard   guard(index);
+  const c10::DeviceIndex index = DeviceIndexOf(device);
+  const c10::DeviceGuard guard(c10::Device(device.type(), index));
   const auto             aggregate = static_cast<size_t>(c10::CachingAllocator::StatType::AGGREGATE);
   std::vector<int64_t>   shape{ 1, static_cast<int64_t>(configuration.GetNumberOfChannels()) };
   shape.insert(shape.end(), patchSize.rbegin(), patchSize.rend());
@@ -224,12 +219,8 @@ MeasureBatchBudget(const ImpactModelConfiguration & configuration,
   const int64_t peakOne = peakOf(1);
   const int64_t perPatch = std::max<int64_t>(peakOf(2) - peakOne, std::max<int64_t>(peakOne / 2, 1));
 
-  size_t freeBytes = 0, totalBytes = 0;
-  if (cudaMemGetInfo(&freeBytes, &totalBytes) != cudaSuccess)
-  {
-    return 0;
-  }
-  const auto    stats = c10::cuda::CUDACachingAllocator::getDeviceStats(index);
+  const size_t  freeBytes = at::accelerator::getMemoryInfo(index).first;
+  const auto    stats = at::accelerator::getDeviceStats(index);
   const int64_t cached = stats.reserved_bytes[aggregate].current - stats.allocated_bytes[aggregate].current;
   const double  usable = static_cast<double>(static_cast<int64_t>(freeBytes) + std::max<int64_t>(cached, 0)) * safety;
   int64_t       estimate = std::max<int64_t>(static_cast<int64_t>(usable / static_cast<double>(perPatch)), 1);
@@ -244,17 +235,10 @@ MeasureBatchBudget(const ImpactModelConfiguration & configuration,
     }
     catch (...)
     {
-      c10::cuda::CUDACachingAllocator::emptyCache();
+      at::accelerator::emptyCache();
       throw;
     }
   });
-#else
-  (void)configuration;
-  (void)device;
-  (void)safety;
-  (void)largest;
-  return 0;
-#endif
 }
 
 /** Bound every configuration by min(requested, measured budget); 0 for either means "no bound".
@@ -289,14 +273,10 @@ EffectiveBatchSize(const std::vector<ImpactModelConfiguration> & configurations)
 inline void
 ReleaseCachedDeviceMemory(const torch::Device & device)
 {
-#if ITK_IMPACT_HAS_CUDA_MEMORY_STATS
   if (device.is_cuda())
   {
-    c10::cuda::CUDACachingAllocator::emptyCache();
+    at::accelerator::emptyCache();
   }
-#else
-  (void)device;
-#endif
 }
 
 /** Halve the bound after a batch of `attempted` failed to allocate. */

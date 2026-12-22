@@ -23,7 +23,7 @@
 // cells, Adam stepped by parts of the cell grid, and the mapped files of what grows with the image. LibTorch-backed:
 // included by the .hxx only.
 
-#include "itkImpactBatchBudget.h" // whether the build reads the memory of a device
+#include "itkImpactBatchBudget.h"
 #include "itkImpactModelConfiguration.h"
 #include "itkImpactTorchRegistrationHelpers.h"
 
@@ -1053,20 +1053,9 @@ MapCellGridPixels(const std::vector<int64_t> & cells, ScratchFiles & scratch)
 inline double
 ResidentBudget(const torch::Device & device)
 {
-#if ITK_IMPACT_HAS_CUDA_MEMORY_STATS
   if (device.is_cuda())
   {
-    c10::cuda::CUDAGuard guard(device.index());
-    size_t               freeBytes = 0, totalBytes = 0;
-    if (cudaMemGetInfo(&freeBytes, &totalBytes) == cudaSuccess)
-    {
-      return static_cast<double>(freeBytes) * 0.5;
-    }
-  }
-#endif
-  if (device.is_cuda())
-  {
-    return 0.0; // the device memory could not be read: nothing stays resident
+    return static_cast<double>(at::accelerator::getMemoryInfo(DeviceIndexOf(device)).first) * 0.5;
   }
 #if defined(_WIN32)
   return 4.0 * 1024.0 * 1024.0 * 1024.0;
