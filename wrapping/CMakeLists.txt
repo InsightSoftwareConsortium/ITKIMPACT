@@ -16,12 +16,6 @@
 #
 #==========================================================================
 
-# CastXML's Clang does not know GCC's __float80, which libstdc++'s C++20 <compare> names
-# when __SIZEOF_FLOAT80__ is defined: the wrapping's parse goes without that macro.
-if(CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
-  string(APPEND CMAKE_CXX_FLAGS " -U__SIZEOF_FLOAT80__")
-endif()
-
 itk_wrap_module(Impact)
 # Wrap itkImpactModelConfiguration first: it declares the %template for
 # std::vector<itk::ImpactModelConfiguration> (the type the metric/registration setters take).
@@ -30,7 +24,13 @@ itk_wrap_module(Impact)
 # see it as an opaque type and reject Python lists. WRAPPER_SUBMODULE_ORDER is honored
 # ahead of the default alphabetical order by itk_auto_load_submodules().
 set(WRAPPER_SUBMODULE_ORDER itkImpactModelConfiguration)
+# CastXML's Clang cannot parse the C++20 parts of GCC 12's and MSVC's standard libraries. The
+# wrapped headers are torch-free C++17, so CastXML parses them as such. The standard is
+# restored before itk_end_wrap_module() creates the Python module, which needs LibTorch's C++20.
+set(Impact_CXX_STANDARD ${CMAKE_CXX_STANDARD})
+set(CMAKE_CXX_STANDARD 17)
 itk_auto_load_submodules()
+set(CMAKE_CXX_STANDARD ${Impact_CXX_STANDARD})
 itk_end_wrap_module()
 
 # The Python module must link the compiled Impact library, which holds the only
