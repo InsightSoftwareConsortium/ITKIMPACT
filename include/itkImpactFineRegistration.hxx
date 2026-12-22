@@ -1891,16 +1891,17 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::DynamicThreadedGenerateData(
 {
   if (m_BSplineGrid) // the B-spline evaluated on its nodes at every voxel, as ITK's transform evaluates it
   {
-    constexpr unsigned int Dim = ImageDimension;
-    const auto &           start = m_FixedImage->GetLargestPossibleRegion().GetIndex();
-    const auto * const     nodes = m_BSplineNodes->GetBufferPointer();
-    const auto &           strides = m_BSplineNodes->GetOffsetTable();
+    constexpr unsigned int                              Dim = ImageDimension;
+    const auto &                                        start = m_FixedImage->GetLargestPossibleRegion().GetIndex();
+    const auto * const                                  nodes = m_BSplineNodes->GetBufferPointer();
+    const auto &                                        strides = m_BSplineNodes->GetOffsetTable();
     ImageRegionIteratorWithIndex<DisplacementFieldType> it(this->GetOutput(), region);
     for (it.GoToBegin(); !it.IsAtEnd(); ++it)
     {
       std::array<OffsetValueType, Dim>       first;
       std::array<std::array<double, 4>, Dim> weights;
-      for (unsigned int d = 0; d < Dim; ++d) // the voxel's place in nodes: node j lies j - 1 cells past the domain's start
+      // The voxel's place in nodes: node j lies j - 1 cells past the domain's start.
+      for (unsigned int d = 0; d < Dim; ++d)
       {
         const double u = (static_cast<double>(it.GetIndex()[d] - start[d]) + 0.5 + Impact::BSplineDomainMargin) /
                            m_BSplineCell[Dim - 1 - d] +
@@ -1910,7 +1911,9 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::DynamicThreadedGenerateData(
         for (unsigned int k = 0; k < 4; ++k)
         {
           const double t = std::abs(u - static_cast<double>(j0 + k));
-          weights[d][k] = t < 1.0 ? (4.0 - 6.0 * t * t + 3.0 * t * t * t) / 6.0 : t < 2.0 ? std::pow(2.0 - t, 3) / 6.0 : 0.0;
+          weights[d][k] = t < 1.0   ? (4.0 - 6.0 * t * t + 3.0 * t * t * t) / 6.0
+                          : t < 2.0 ? std::pow(2.0 - t, 3) / 6.0
+                                    : 0.0;
         }
       }
       std::array<double, Dim> sum{};
