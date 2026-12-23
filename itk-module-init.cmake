@@ -44,7 +44,10 @@ if(NOT Torch_DIR AND NOT DEFINED Torch_ROOT)
     find_program(IMPACT_Python_EXECUTABLE NAMES python3 python)
   endif()
   if(IMPACT_Python_EXECUTABLE)
-    set(IMPACT_Torch_code "import torch; print(torch.utils.cmake_prefix_path)")
+    # The path torch.utils.cmake_prefix_path gives, found without importing torch: loading
+    # LibTorch in a wheel-build environment can clash with what that Python loads (e.g. the
+    # manylinux image's older libstdc++ breaks its numpy), which fails the import.
+    set(IMPACT_Torch_code "import importlib.util, os; spec = importlib.util.find_spec('torch'); print(os.path.join(os.path.dirname(spec.origin), 'share', 'cmake'))")
     execute_process(
       COMMAND "${IMPACT_Python_EXECUTABLE}" -c "${IMPACT_Torch_code}"
       OUTPUT_VARIABLE IMPACT_Torch_cmake_prefix
