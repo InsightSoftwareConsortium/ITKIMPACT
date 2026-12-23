@@ -21,12 +21,13 @@ jobs:
     with:
       os-list: '["ubuntu-22.04", "windows-2022", "macos-26"]'
 
-  # NOTE: the Python wheel job is intentionally disabled for now.
-  # itk-impact links LibTorch, which the stock ITK wheel build (dockcross manylinux, no
-  # Torch/CUDA in the container) does not provision, and the reusable workflow cannot exclude
-  # libtorch from the wheel. Wheels are built out-of-band until this is wired up properly.
-  # To re-enable once ready:
-  #   python-build-workflow:
-  #     uses: InsightSoftwareConsortium/ITKRemoteModuleBuildTestPackageAction/.github/workflows/build-test-package-python.yml@v5.4.8
-  #     secrets:
-  #       pypi_password: ${{ secrets.pypi_password }}
+  # Builds wheels against the ITK v6.0rc01 ITKPythonBuilds caches (Linux x86_64 and aarch64,
+  # macOS arm64, Windows) to test them. The reusable workflow cannot exclude LibTorch, so these
+  # wheels bundle it and are for testing only: build-wheels.yml builds the wheels to publish.
+  # No PyPI secret is passed, so nothing is uploaded.
+  python-build-workflow:
+    uses: thewtex/ITKRemoteModuleBuildTestPackageAction/.github/workflows/build-test-package-python.yml@v6.0rc01
+    with:
+      # ITKPythonPackage has not tagged v6.0rc01 yet; its release branch has the build scripts.
+      itk-python-package-org: thewtex
+      itk-python-package-tag: itk-6.0rc01
