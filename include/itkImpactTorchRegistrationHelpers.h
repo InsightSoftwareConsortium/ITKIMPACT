@@ -529,8 +529,8 @@ MapLoss(const Loss &                 loss,
  * point. At a whole displacement, a zero one first of all, a point reads a map exactly at a sample, where linear
  * interpolation has a kink: grid_sample takes the slope of one side or the other as the float rounding of its own
  * affine map of the point's position falls, which differs from one grid, device or window to another. The warps below
- * decide from the displacement alone, so that the whole-image run and its runs by regions take the same slope on every
- * device. */
+ * round as ConvexAdam's does on its own grid, from the point's sample in the whole map alone, so that the whole-image
+ * run and its runs by regions take the same slope on every device. */
 /** @{ */
 /** The samples of a map of `extent` samples (along one tensor axis) a point moves by when the field moves it by one
  * voxel: the fine stage scales a displacement as ConvexAdam does, by shrink * (cells - 1) / 2 voxels for half the
@@ -560,7 +560,7 @@ BoxIndices(const std::vector<int64_t> & c0, const std::vector<int64_t> & c1, con
 
 /** WarpMap's `index` and `displacement` for points at `positions` ({n, Dim}, samples of the map in tensor order) moved
  * by `moved` ({n, Dim}, undefined for none): each point's sample is floor(position) and its displacement the rest plus
- * `moved`, so that a point on a sample moved by a whole displacement takes the slope above, as a box's points do. */
+ * `moved`, so that a point on a sample moved by a whole displacement takes the slope a box's points take. */
 inline std::pair<std::vector<torch::Tensor>, torch::Tensor>
 PointWarp(const torch::Tensor & positions, const torch::Tensor & moved)
 {
@@ -574,13 +574,42 @@ PointWarp(const torch::Tensor & positions, const torch::Tensor & moved)
   return { index, (moved.defined() ? rest + moved : rest).t().unsqueeze(0) };
 }
 
-/** The whole part of a displacement `along` (in samples) that a warp reads from: a displacement less than 1e-4 of a
- * sample below a whole one is taken as that whole one, so that two ways of computing the same field, which round it
- * differently, take the same slope there. */
+/** How far from its sample ConvexAdam's warp reads each sample of a tensor axis of `extent` at no displacement: a few
+ * 1e-6 above or below. {extent}. Its grid is affine_grid's, which grid_sample maps back to samples, in single
+ * precision: this is what the round trip leaves, and 1e-6 at least (above, where it leaves nothing), about what adding
+ * a displacement to that grid rounds away, so that two ways of computing the same field take the same slope. Computed
+ * one sample at a time with the operations PyTorch fuses on a GPU, where ConvexAdam runs: its CPU kernels round
+ * otherwise from one processor to another. */
 inline torch::Tensor
-WarpBelow(const torch::Tensor & along)
+WarpRounding(int64_t extent)
 {
-  return torch::floor(along + 1e-4);
+  constexpr float    least = 1e-6f;
+  std::vector<float> rounding(extent, least);
+  if (extent > 1)
+  {
+    const float size = static_cast<float>(extent);
+    const float step = 2.0f / (size - 1.0f);
+    const float inverse = 1.0f / size;
+    for (int64_t i = 0; i < extent; ++i)
+    {
+      const float          along = i < extent / 2 ? std::fma(step, static_cast<float>(i), -1.0f)
+                                                  : std::fma(-step, static_cast<float>(extent - 1 - i), 1.0f);
+      const volatile float coordinate = along * (size - 1.0f) * inverse; // not fused with the sum
+      const float          shifted = coordinate + 1.0f;
+      const float          left = std::fma(shifted, size, -1.0f) / 2.0f - static_cast<float>(i);
+      rounding[i] = left < 0.0f ? std::min(left, -least) : std::max(left, least);
+    }
+  }
+  return torch::tensor(rounding);
+}
+
+/** The sample below the points of the samples `index` (integers broadcasting to `along`) of an axis of `extent` moved
+ * by `along` (in samples), relative to `index`: the whole part of the displacement and ConvexAdam's rounding there. */
+inline torch::Tensor
+WarpBelow(const torch::Tensor & index, const torch::Tensor & along, int64_t extent)
+{
+  return torch::floor(
+    along + WarpRounding(extent).to(along).index_select(0, index.clamp(0, extent - 1).flatten()).view(index.sizes()));
 }
 
 /** What WarpMap reads from, the corners around each point along each axis: the offset of the sample below in the
@@ -590,7 +619,7 @@ struct WarpCorners
 {
   std::vector<torch::Tensor> below;  // per axis, the sample below each point, in the window ({1, n...})
   std::vector<torch::Tensor> inside; // per axis and side (2 d + upper), whether that sample lies in the map
-  std::vector<torch::Tensor> above;  // per axis, the weight of the sample above, d - WarpBelow(d)
+  std::vector<torch::Tensor> above;  // per axis, the weight of the sample above, d - WarpBelow(index, d)
   std::vector<int64_t>       window;
 };
 
@@ -606,7 +635,7 @@ MakeWarpCorners(const torch::Tensor &              map,
   for (size_t d = 0; d < dim; ++d)
   {
     const torch::Tensor along = displacement.select(1, static_cast<int64_t>(d));
-    const torch::Tensor whole = WarpBelow(along);
+    const torch::Tensor whole = WarpBelow(index[d], along, extent[d]);
     const torch::Tensor sample = index[d] + whole.to(torch::kLong);
     corners.window.push_back(map.size(2 + static_cast<int64_t>(d)));
     corners.above.push_back(along - whole);
@@ -779,8 +808,8 @@ public:
 /** `map` ({1, C, window...}: the samples of a map of `extent` samples from `first` on, tensor order) read by linear
  * interpolation, zeros past the map, at the samples `index` (per tensor axis, integers broadcasting to {1, n...})
  * moved by `displacement` ({1, Dim, n...}, in the map's samples): {1, C, n...}, differentiable to the displacement (the
- * map is a constant). Along each axis a point reads from its sample plus WarpBelow(d), with the weight the rest of d:
- * at a whole displacement the slope is the one above it. The window holds every sample the points read. The backward
+ * map is a constant). Along each axis a point reads from its sample plus WarpBelow(index, d), with the weight the rest
+ * of d: at a whole displacement the slope is ConvexAdam's. The window holds every sample the points read. The backward
  * pass reads the corners again, so that the graph holds no more than the displacement. */
 template <unsigned int Dim>
 torch::Tensor

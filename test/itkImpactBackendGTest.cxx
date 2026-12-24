@@ -4314,8 +4314,8 @@ TEST(ImpactTorchAdam, LowResControlGrid)
 }
 
 // The fine stage's warp of a map: off the samples, grid_sample's interpolation and its gradient to the displacement,
-// from any window of the map; at a whole displacement, the slope above.
-TEST(ImpactTorchAdam, WarpMapReadsAsGridSampleAndTakesTheSlopeAbove)
+// from any window of the map; at a whole displacement, ConvexAdam's slope.
+TEST(ImpactTorchAdam, WarpMapReadsAsGridSampleAndTakesTheSlopeOfConvexAdam)
 {
   namespace F = torch::nn::functional;
   torch::manual_seed(5);
@@ -4353,12 +4353,45 @@ TEST(ImpactTorchAdam, WarpMapReadsAsGridSampleAndTakesTheSlopeAbove)
               .max()
               .item<double>(),
             0.0);
-  // At a zero displacement, the slope along each axis is the difference with the next sample.
-  const torch::Tensor zero = torch::zeros({ 1, 3, 4, 3, 4 }).requires_grad_(true);
-  itk::Impact::WarpMap<3>(map, { 0, 0, 0 }, extent, index, zero).select(1, 0).sum().backward();
-  const torch::Tensor centre = map.select(1, 0).narrow(1, 1, 4).narrow(2, 1, 3).narrow(3, 2, 4);
-  const torch::Tensor next = map.select(1, 0).narrow(1, 2, 4).narrow(2, 1, 3).narrow(3, 2, 4);
-  EXPECT_LT((zero.grad().select(1, 0) - (next - centre)).abs().max().item<double>(), 1e-6);
+  // At a whole displacement, ConvexAdam's slope along each axis: the difference with the sample below where its own
+  // grid falls under the sample (WarpRounding), with the next one elsewhere; the value is the sample's either way.
+  for (const float whole : { 0.0f, 1.0f, -1.0f })
+  {
+    const int64_t       moved = std::lround(whole);
+    const torch::Tensor field = torch::full({ 1, 3, 4, 3, 4 }, whole).requires_grad_(true);
+    const torch::Tensor read = itk::Impact::WarpMap<3>(map, { 0, 0, 0 }, extent, index, field);
+    read.select(1, 0).sum().backward();
+    const torch::Tensor padded =
+      F::pad(map, F::PadFuncOptions({ 2, 2, 2, 2, 2, 2 })).select(1, 0); // zeros past the map
+    auto at = [&](int64_t z, int64_t y, int64_t x) {
+      return padded.narrow(1, 3 + moved + z, 4).narrow(2, 3 + moved + y, 3).narrow(3, 4 + moved + x, 4);
+    };
+    EXPECT_LT((read.select(1, 0) - at(0, 0, 0)).abs().max().item<double>(), 1e-3) << "moved by " << whole;
+    for (int64_t d = 0; d < 3; ++d)
+    {
+      const torch::Tensor rounding =
+        itk::Impact::WarpRounding(extent[d]).index_select(0, index[d].flatten()).view(index[d].sizes());
+      const torch::Tensor above = at(d == 0, d == 1, d == 2) - at(0, 0, 0);
+      const torch::Tensor below = at(0, 0, 0) - at(-(d == 0), -(d == 1), -(d == 2));
+      EXPECT_LT((field.grad().select(1, d) - torch::where(rounding < 0, below, above)).abs().max().item<double>(), 1e-3)
+        << "axis " << d << ", moved by " << whole;
+    }
+  }
+}
+
+// ConvexAdam's grid falls on both sides of the samples, never on them, within 1e-4.
+TEST(ImpactTorchAdam, WarpRoundingFollowsTheGridOfConvexAdam)
+{
+  EXPECT_GT(itk::Impact::WarpRounding(1).item<float>(), 0.0f);
+  for (const int64_t extent : { int64_t{ 46 }, int64_t{ 96 }, int64_t{ 126 } })
+  {
+    const torch::Tensor rounding = itk::Impact::WarpRounding(extent);
+    ASSERT_EQ(rounding.size(0), extent);
+    EXPECT_LT(rounding.min().item<float>(), 0.0f) << extent;
+    EXPECT_GT(rounding.max().item<float>(), 0.0f) << extent;
+    EXPECT_GE(rounding.abs().min().item<float>(), 1e-6f) << extent;
+    EXPECT_LT(rounding.abs().max().item<float>(), 1e-4f) << extent;
+  }
 }
 
 // A warp of more points than a slab holds (WarpMapFunction::SlabPoints) goes by slabs of slices: to the bit, the values
