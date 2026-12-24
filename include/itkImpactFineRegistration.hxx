@@ -2340,7 +2340,8 @@ ImpactFineRegistration<TFixedImage, TMovingImage>::SolveByRegions()
       torch::NoGradGuard noGrad;
       for (unsigned int d = 0; d < Dim; ++d)
       {
-        const torch::Tensor sample = index[d] + Impact::WarpBelow(displacement.select(1, d)).to(torch::kLong);
+        const torch::Tensor sample =
+          index[d] + Impact::WarpBelow(index[d], displacement.select(1, d), spatial[d]).to(torch::kLong);
         ends.push_back(sample.min());
         ends.push_back(sample.max());
       }
